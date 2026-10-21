@@ -65,6 +65,50 @@ img.Image? _decodeImageJob(Uint8List bytes) => img.decodeImage(bytes);
 Uint8List _encodePngJob(img.Image image) =>
     Uint8List.fromList(img.encodePng(image));
 
+/// PNG bằng OpenCV (zlib native, mức nén 1) thay cho img.encodePng thuần Dart (~3.4 s với ảnh warp 9.4 MP).
+/// Vẫn lossless: decode lại ra đúng pixel RGB cũ, nên Stage 2-3 đọc ảnh warp đã lưu không đổi kết quả.
+Future<Uint8List> _encodePngCv(img.Image image) async {
+  final rgb = _toMatRgb(image);
+  final bgr = cv.cvtColor(rgb, cv.COLOR_RGB2BGR);
+  rgb.dispose();
+  final (ok, bytes) =
+      await cv.imencodeAsync('.png', bgr, params: cv.VecI32.fromList([cv.IMWRITE_PNG_COMPRESSION, 1]));
+  bgr.dispose();
+  if (!ok) throw Exception('PNG encode failed');
+  return bytes;
+}
+
+/// Ảnh xem trước Stage 1 bằng OpenCV: ảnh chụp thu về cạnh dài ≤ [maxSide] px (INTER_AREA) + tứ giác và 4 góc
+/// plate, JPEG; kèm thumbnail rộng [thumbW] px. Chỉ để hiển thị — thay cho vẽ từng pixel trên ảnh 12 MP bằng
+/// package:image rồi giải mã lại để làm thumbnail (~9 s).
+Future<(Uint8List, Uint8List)> cornersPreviewJpg(img.Image image, List<Map<String, double>> corners,
+    {int maxSide = 2048, int thumbW = 900}) async {
+  final src = _toMatRgb(image);
+  final s = math.min(1.0, maxSide / math.max(image.width, image.height));
+  final small = s < 1
+      ? cv.resize(src, (_rhu(image.width * s), _rhu(image.height * s)), interpolation: cv.INTER_AREA)
+      : src.clone();
+  src.dispose();
+  final bgr = cv.cvtColor(small, cv.COLOR_RGB2BGR);
+  small.dispose();
+  final gold = cv.Scalar(0, 215, 255); // BGR
+  final t = math.max(2, (math.max(bgr.cols, bgr.rows) / 500).round());
+  final p = [for (final c in corners) cv.Point(_rhu(c['x']! * s), _rhu(c['y']! * s))];
+  for (var i = 0; i < p.length; i++) {
+    cv.line(bgr, p[i], p[(i + 1) % p.length], gold, thickness: t, lineType: cv.LINE_AA);
+  }
+  for (final q in p) {
+    cv.circle(bgr, q, 3 * t, gold, thickness: -1, lineType: cv.LINE_AA);
+  }
+  final (_, jpg) = await cv.imencodeAsync('.jpg', bgr, params: cv.VecI32.fromList([cv.IMWRITE_JPEG_QUALITY, 90]));
+  final w = math.min(thumbW, bgr.cols);
+  final th = cv.resize(bgr, (w, _rhu(bgr.rows * w / bgr.cols)), interpolation: cv.INTER_AREA);
+  final (_, thumb) = await cv.imencodeAsync('.jpg', th, params: cv.VecI32.fromList([cv.IMWRITE_JPEG_QUALITY, 82]));
+  bgr.dispose();
+  th.dispose();
+  return (jpg, thumb);
+}
+
 /// Detection result (stage 1 + 2) — used by preview screen before classification.
 class DetectionResult {
   final List<Map<String, double>> corners; // TL,TR,BR,BL (pixel coords)
@@ -153,6 +197,7 @@ class InferenceService {
   /// Initialize Stage 1 + Stage 3 (Stage 2 lazy on YOLO mode).
   Future<bool> initialize() async {
     if (_isInitialized) return true;
+    final sw = Stopwatch()..start();
     try {
       OrtEnv.instance.init();
       _cfg = await PipelineConfig.load();
@@ -190,6 +235,7 @@ class InferenceService {
       }
 
       _isInitialized = true;
+      print('[Time] load Stage 1 + 3: ${sw.elapsedMilliseconds}ms');
       return true;
     } catch (e) {
       print('[Inference] init failed: $e');
@@ -207,12 +253,14 @@ class InferenceService {
   Future<bool> ensureStage2Loaded() async {
     if (_stage2Loaded) return true;
     if (!_stage2Available) return false;
+    final sw = Stopwatch()..start();
     try {
       _stage2Session = await _loadSession(_cfg.modelAsset(_cfg.stage2Model));
       _s2In = _stage2Session!.inputNames;
       _s2Out = _stage2Session!.outputNames;
       _stage2Loaded = true;
       print('[Inference] Stage2 (YOLO) loaded inputs=$_s2In outputs=$_s2Out');
+      print('[Time] load Stage 2: ${sw.elapsedMilliseconds}ms');
       return true;
     } catch (e) {
       print('[Inference] Stage2 YOLO load failed: $e');
@@ -532,12 +580,18 @@ class InferenceService {
 
   /// Stage 1: [corners] null -> model dự đoán; có -> góc chỉnh tay. Warp + lưu PNG + kiểm tra chất lượng.
   Future<Stage1Output> stage1Warp(String imagePath, {List<Map<String, double>>? corners}) async {
+    final sw = Stopwatch()..start();
     final image = await _decodePhoto(imagePath);
+    final tDecode = sw.elapsedMilliseconds;
     final auto = corners == null ? await runStage1(image) : null;
+    final tModel = sw.elapsedMilliseconds;
     final use = orderCorners(corners ?? auto!);
     final warped = _warpPlate(image, use);
-    final bytes = await compute(_encodePngJob, warped.image);
+    final tWarp = sw.elapsedMilliseconds;
+    final bytes = await _encodePngCv(warped.image);
     final file = await ImageUtils.saveImage(bytes, 'warped_plate_${DateTime.now().millisecondsSinceEpoch}.png');
+    print('[Time] stage1Warp: decode ${tDecode}ms, model ${tModel - tDecode}ms, warp ${tWarp - tModel}ms, '
+        'png ${sw.elapsedMilliseconds - tWarp}ms, total ${sw.elapsedMilliseconds}ms');
     final qc = quadMetrics(use, image.width.toDouble(), image.height.toDouble());
     return Stage1Output(
       source: corners == null ? Stage1Meta.sourceAuto : Stage1Meta.sourceManual,
@@ -557,12 +611,29 @@ class InferenceService {
     final GridResult r;
     final String source;
     var stretched = false;
+    final sw = Stopwatch()..start();
+    var yoloMs = 0, gridMs = 0, passes = 0;
+    Future<List<Det>> yolo({bool stretch = false}) async {
+      final t = Stopwatch()..start();
+      final d = await _yoloDets(warped, stretch: stretch);
+      yoloMs += t.elapsedMilliseconds;
+      passes++;
+      return d;
+    }
+
+    GridResult grid(GridResult Function(List<Det>) fn, List<Det> d) {
+      final t = Stopwatch()..start();
+      final g = fn(d);
+      gridMs += t.elapsedMilliseconds;
+      return g;
+    }
+
     // Như OnnxPipeline.stage2_grid: lưới phải nội suy quá nhiều (ảnh tối / tương phản thấp) -> chạy lại YOLO trên
     // ảnh kéo giãn tương phản, giữ kết quả khớp nhiều ô hơn.
     Future<GridResult> withRetry(GridResult Function(List<Det>) fn) async {
-      final g = fn(await _yoloDets(warped));
+      final g = grid(fn, await yolo());
       if (g.nInterpolated <= _cfg.stage2RetryInterpFrac * g.boxes.length) return g;
-      final g2 = fn(await _yoloDets(warped, stretch: true));
+      final g2 = grid(fn, await yolo(stretch: true));
       final n1 = g.detected.where((d) => d).length, n2 = g2.detected.where((d) => d).length;
       print('[Stage2] ${g.nInterpolated} noi suy -> chay lai YOLO tren anh keo gian tuong phan: $n1 -> $n2 o khop');
       if (n2 <= n1) return g;
@@ -589,6 +660,7 @@ class InferenceService {
           ];
     print('[Stage2] $source: ${r.rows}x${r.cols}, ${r.nDet} det, ${r.nInterpolated} noi suy, '
         '${r.nSnapped} snap, shift=${r.shift}, warn=$warn');
+    print('[Time] stage2Detect: yolo ${yoloMs}ms ($passes lan), grid ${gridMs}ms, total ${sw.elapsedMilliseconds}ms');
     return Stage2Output(source: source, boxes: _boxesFromGrid(r), grid: r, warn: warn, stretched: stretched);
   }
 

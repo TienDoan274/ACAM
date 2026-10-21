@@ -150,7 +150,7 @@ Uint8List renderAnnotatedVizJob(Map<String, dynamic> args) {
   final confidences = confRaw == null
       ? null
       : confRaw.map((k, v) => MapEntry(k as int, (v as num).toDouble()));
-  // Màu Stage 2 user chọn (Stage2Style.vizPalette) + độ dày nét
+  // Màu Stage 2 theo nguồn box (Stage2Style.vizPalette) + độ dày nét
   final paletteRaw = args['palette'] as Map<Object?, Object?>?;
   final palette = paletteRaw?.map((k, v) => MapEntry(k as int, (v as List).cast<int>()));
   final lineWidth = (args['lineWidth'] as int?) ?? 1;
@@ -181,17 +181,6 @@ Uint8List renderAnnotatedVizJob(Map<String, dynamic> args) {
   final annotated = ImageUtils.drawWellBoxes(work, scaledBoxes, classes,
       confidences: confidences, palette: palette, lineWidth: lineWidth);
   return Uint8List.fromList(img.encodePng(annotated));
-}
-
-/// Isolate job: decode a full-res photo, draw the Stage 1 corner overlay and
-/// encode JPEG — three multi-second steps kept off the UI isolate.
-Uint8List renderCornersVizJob(Map<String, dynamic> args) {
-  // 'image': ảnh đã decode sẵn (Stage 1 vừa decode) — tránh decode lại; không có thì decode 'bytes'
-  final decoded = (args['image'] as img.Image?) ?? img.decodeImage(args['bytes'] as Uint8List);
-  if (decoded == null) return Uint8List(0);
-  final annotated = ImageUtils.drawCorners(
-      decoded, (args['corners'] as List).cast<Map<String, double>>());
-  return Uint8List.fromList(img.encodeJpg(annotated, quality: 90));
 }
 
 /// Kết quả Stage 1 / Stage 2 trong bộ nhớ, truyền giữa các stage của cùng một lần chạy
@@ -243,7 +232,6 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
   bool _isLoading = true;
   bool _isProcessing = false;
   String _statusMessage = '';
-  Stage2Style _s2Style = Stage2Style.standard; // màu box Stage 2 (chú thích trong card + ảnh preview)
 
   ProjectEntry get project => widget.project;
 
@@ -251,9 +239,6 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
   void initState() {
     super.initState();
     _loadData();
-    Stage2Style.load().then((s) {
-      if (mounted) setState(() => _s2Style = s);
-    });
   }
 
   Future<void> _loadData() async {
@@ -971,7 +956,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
               }),
               Padding(
                 padding: const EdgeInsets.only(top: 4),
-                child: Text('Tap the magnifier to zoom in and change the box colours.',
+                child: Text('Tap the magnifier to zoom in (box colour and line width adjustable).',
                     style: TextStyle(fontSize: 10, color: Colors.grey[600])),
               ),
             ],
@@ -989,7 +974,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
           Container(
             width: 11,
             height: 11,
-            decoration: BoxDecoration(border: Border.all(color: Color(_s2Style.color(kind)), width: 2.5)),
+            decoration: BoxDecoration(border: Border.all(color: Color(Stage2Style.kindColor(kind)), width: 2.5)),
           ),
           const SizedBox(width: 4),
           Text(text, style: const TextStyle(fontSize: 11)),
@@ -1035,7 +1020,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
         : 'model detected $nDet wells · ${m2.nWells} wells in grid';
   }
 
-  /// Stage 2 phóng to: box vẽ vector trên plate, đổi được màu / độ dày. Màu đổi -> vẽ lại ảnh preview.
+  /// Stage 2 phóng to: box cuối cùng vẽ vector trên plate, đổi được màu / độ dày (không đụng ảnh preview).
   Future<void> _openStage2Viewer(PipelineImageEntry entry) async {
     final image = await _db.getPipelineImageById(entry.id!) ?? entry;
     final m1 = Stage1Meta.tryParse(image.stage1Meta);
@@ -1065,7 +1050,6 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
       if (png != null) _openImageViewer(context, png, 'Stage 2 — Detected wells');
       return;
     }
-    final before = _s2Style.key;
     final view = edit;
     await Navigator.push(
       context,
@@ -1073,53 +1057,11 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
         builder: (_) => Stage2ViewerScreen(
           image: view,
           boxes: boxes,
-          manualGeom: m2.source == Stage2Meta.sourceGeom,
           title: 'Stage 2 — ${image.imagePath.split(RegExp(r'[\\/]')).last}',
           summary: _stage2Summary(m2),
         ),
       ),
     );
-    final style = await Stage2Style.load();
-    if (!mounted) return;
-    setState(() => _s2Style = style);
-    if (style.key != before && !_isProcessing) await _rerenderStage2Preview(image, m2, view, boxes, style);
-  }
-
-  /// Vẽ lại ảnh preview Stage 2 theo màu mới, trên ảnh hiển thị ≤2048 px (ảnh preview vốn cũng ≤2048).
-  Future<void> _rerenderStage2Preview(PipelineImageEntry image, Stage2Meta m2, EditImage edit,
-      List<Map<String, dynamic>> boxes, Stage2Style style) async {
-    _setProcessing('Updating Stage 2 preview...');
-    try {
-      final disp = await _inference.loadImage(edit.path);
-      final sx = edit.dispW / edit.srcW, sy = edit.dispH / edit.srcH;
-      final scaled = [
-        for (final b in boxes)
-          {
-            ...b,
-            'x1': (b['x1'] as num) * sx,
-            'y1': (b['y1'] as num) * sy,
-            'x2': (b['x2'] as num) * sx,
-            'y2': (b['y2'] as num) * sy,
-          }
-      ];
-      final vizPath = await _renderAndSaveViz(
-          disp, scaled, ImageUtils.stage2VizCodes(boxes, manualGeom: m2.source == Stage2Meta.sourceGeom), 'stage2_detection',
-          palette: style.vizPalette(), lineWidth: style.pngLineWidth);
-      await _markStage(image.id!, 'stage2', 'completed', outputPath: vizPath);
-      await _createThumb(vizPath, width: 900);
-      final old = image.stage2OutputPath;
-      if (old != null && old != vizPath) {
-        for (final f in [old, _thumbPathOf(old)]) {
-          try {
-            await File(f).delete();
-          } catch (_) {}
-        }
-      }
-    } catch (e) {
-      print('[Workspace] stage 2 preview update failed: $e');
-    }
-    _clearProcessing();
-    await _loadData();
   }
 
   Widget _buildStage3Card() {
@@ -1945,18 +1887,21 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     final prev = Stage1Meta.parse(image.stage1Meta);
     final out = await _inference.stage1Warp(image.imagePath, corners: manualCorners);
 
-    // Annotated corners preview on the ORIGINAL image (draw + encode off the
-    // UI isolate — a full-res photo takes seconds for each step).
+    // Ảnh xem trước 4 góc trên ảnh gốc (OpenCV, thu về cạnh dài ≤ 2048 px) + thumbnail từ cùng ảnh đó,
+    // không giải mã lại file.
     String visPath = out.warpedPath;
+    var thumbDone = false;
     try {
-      final jpgBytes = await compute(renderCornersVizJob,
-          {'image': out.image, 'corners': out.corners});
-      if (jpgBytes.isNotEmpty) {
-        final file = await ImageUtils.saveImage(jpgBytes,
-            'stage1_corners_${DateTime.now().millisecondsSinceEpoch}.jpg');
-        visPath = file.path;
-      }
-    } catch (_) {}
+      final (jpgBytes, thumbBytes) = await cornersPreviewJpg(out.image, out.corners);
+      final file = await ImageUtils.saveImage(jpgBytes,
+          'stage1_corners_${DateTime.now().millisecondsSinceEpoch}.jpg');
+      visPath = file.path;
+      await File(_thumbPathOf(visPath)).writeAsBytes(thumbBytes);
+      _thumbKnown.add(visPath);
+      thumbDone = true;
+    } catch (e) {
+      print('[Workspace] corners preview failed: $e');
+    }
 
     final corners = [for (final c in out.corners) [c['x']!, c['y']!]];
     final meta = Stage1Meta(
@@ -1970,7 +1915,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
       warn: out.warn,
     );
     await _db.saveStageResult(image.id!, 1, outputPath: visPath, metaJson: jsonEncode(meta.toJson()));
-    await _createThumb(visPath, width: 900);
+    if (!thumbDone) await _createThumb(visPath, width: 900);
     return _S1Run(meta, out.warped);
   }
 
@@ -2007,14 +1952,13 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     final resultPath = '${dir.path}/stage2_wells_$ts.json';
     await Stage2Meta.writeBoxes(resultPath, out.boxes, out.grid.rows, out.grid.cols, run1.meta.warpedSize);
 
-    final style = await Stage2Style.load();
     final vizPath = await _renderAndSaveViz(
         run1.warped,
         out.boxes,
         ImageUtils.stage2VizCodes(out.boxes, manualGeom: out.source == Stage2Meta.sourceGeom),
         'stage2_detection',
-        palette: style.vizPalette(),
-        lineWidth: style.pngLineWidth);
+        palette: Stage2Style.vizPalette(),
+        lineWidth: Stage2Style.pngLineWidth);
 
     final meta = Stage2Meta(
       source: out.source,
@@ -2391,6 +2335,14 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     final prev2 = Stage2Meta.parse(image.stage2Meta);
     _S1Run? run1;
     _S2Run? run2;
+    // Thời gian từng stage gồm cả vẽ ảnh kết quả + lưu file / SQLite (log '[Time]', xem docs/BAO_CAO_TONG_HOP.md §6.2)
+    final sw = Stopwatch()..start();
+    var last = 0;
+    final laps = <String>[];
+    void mark(String stage) {
+      laps.add('$stage ${sw.elapsedMilliseconds - last}ms');
+      last = sw.elapsedMilliseconds;
+    }
 
     if (start <= 1) {
       _setProcessing('$name · Stage 1 · warping plate...');
@@ -2402,6 +2354,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
       if (image?.stage1Status != 'completed') {
         throw Exception('Stage 1 failed');
       }
+      mark('stage1');
     }
 
     if (start <= 2) {
@@ -2412,6 +2365,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
       _setProcessing('$name · Stage 2 · ${keep != null ? 'building your well grid' : 'detecting wells'}...');
       await _loadLight();
       run2 = await _executeStage2(image!, manual: keep, s1: run1);
+      mark('stage2');
     }
 
     image = await _db.getPipelineImageById(imageId);
@@ -2422,6 +2376,8 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     _setProcessing('$name · Stage 3 · classifying wells...');
     await _loadLight();
     await _executeStage3(image, reuse: run2);
+    mark('stage3');
+    print('[Time] $name: ${laps.join(', ')}, total ${sw.elapsedMilliseconds}ms');
   }
 
   int _firstIncompleteStage(PipelineImageEntry image) {

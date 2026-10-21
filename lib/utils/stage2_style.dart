@@ -1,6 +1,8 @@
-/// Màu + độ dày nét box ở ảnh Stage 2 (tô theo nguồn từng box). User chỉnh trong màn hình xem Stage 2
-/// (Stage2ViewerScreen), lưu ở SharedPreferences; dùng cho cả overlay vector khi phóng to lẫn ảnh preview
-/// PNG trong card (ImageUtils.drawWellBoxes qua [vizPalette] / [pngLineWidth]).
+/// Màu box Stage 2.
+/// - Card + ảnh preview PNG: tô theo nguồn box với màu cố định [kindColors], khớp chú thích số lượng trong card
+///   (ImageUtils.drawWellBoxes qua [vizPalette] / [pngLineWidth]).
+/// - Màn hình phóng to (Stage2ViewerScreen): mọi box cuối cùng cùng 1 màu user chọn trên bảng màu + độ dày nét
+///   (thanh kéo), lưu ở SharedPreferences.
 library stage2_style;
 
 import 'dart:convert';
@@ -10,42 +12,34 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'image_utils.dart';
 
 class Stage2Style {
-  static const _prefsKey = 'stage2_style';
+  static const _prefsKey = 'stage2_viewer_style';
 
   /// Nguồn box: YOLO khớp lưới / nội suy từ lưới / YOLO lệch nên dùng vị trí lưới / sinh từ 3 box tay.
   static const kinds = ['detected', 'filled', 'moved', 'manual'];
-  static const labels = {
-    'detected': 'Detected by model',
-    'filled': 'Filled from grid',
-    'moved': 'Moved onto grid',
-    'manual': 'From your 3 wells',
-  };
-  static const defaults = {
+  static const kindColors = {
     'detected': 0xFF00B400,
     'filled': 0xFFFF8C00,
     'moved': 0xFFFFD700,
     'manual': 0xFF00BEFF,
   };
 
-  /// Bảng màu chọn nhanh: tương phản cao trên nền agar xanh / vàng nhạt.
-  static const palette = [
-    0xFF00E676, 0xFF00B400, 0xFFC6FF00, 0xFFFFEA00, 0xFFFF8C00, //
-    0xFFFF1744, 0xFFF500FF, 0xFF00E5FF, 0xFF2979FF, 0xFFFFFFFF, 0xFF000000,
-  ];
+  /// Nét box trên ảnh preview PNG (≤2048 px).
+  static const pngLineWidth = 2;
 
-  /// Độ dày nét (px màn hình ở overlay vector); ảnh PNG dùng [pngLineWidth].
-  static const widths = {'Thin': 1.0, 'Medium': 2.0, 'Thick': 3.5};
+  /// Thanh kéo độ dày nét ở màn hình phóng to (px màn hình, không đổi khi zoom).
+  static const minLineWidth = 0.5;
+  static const maxLineWidth = 6.0;
 
-  final Map<String, int> colors; // ARGB
+  final int boxColor; // ARGB
   final double lineWidth;
-  const Stage2Style(this.colors, this.lineWidth);
+  const Stage2Style(this.boxColor, this.lineWidth);
 
-  static const standard = Stage2Style(defaults, 2.0);
+  static const standard = Stage2Style(0xFF00E676, 2.0);
 
-  int color(String kind) => colors[kind] ?? defaults[kind]!;
+  static int kindColor(String kind) => kindColors[kind]!;
 
-  Stage2Style withColor(String kind, int argb) => Stage2Style({...colors, kind: argb}, lineWidth);
-  Stage2Style withLineWidth(double w) => Stage2Style(colors, w);
+  Stage2Style withColor(int argb) => Stage2Style(argb, lineWidth);
+  Stage2Style withLineWidth(double w) => Stage2Style(boxColor, w.clamp(minLineWidth, maxLineWidth).toDouble());
 
   /// Nguồn của 1 box (map từ InferenceService / Stage2Meta.readBoxes).
   static String kindOf(Map<String, dynamic> box, {bool manualGeom = false}) => manualGeom
@@ -53,9 +47,9 @@ class Stage2Style {
       : (box['snapped'] == true ? 'moved' : (box['interpolated'] == true ? 'filled' : 'detected'));
 
   /// Mã màu Stage 2 (ImageUtils.stage2VizCodes) -> [r, g, b] cho drawWellBoxes (gửi được qua isolate).
-  Map<int, List<int>> vizPalette() {
+  static Map<int, List<int>> vizPalette() {
     List<int> rgb(String k) {
-      final c = color(k);
+      final c = kindColor(k);
       return [(c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF];
     }
 
@@ -67,26 +61,19 @@ class Stage2Style {
     };
   }
 
-  /// Nét trên ảnh PNG ≤2048 px: 1 / 2 / 3 px.
-  int get pngLineWidth => lineWidth <= 1.0 ? 1 : (lineWidth <= 2.0 ? 2 : 3);
-
-  String get key => jsonEncode(toJson());
-
-  Map<String, dynamic> toJson() => {'colors': colors, 'line_width': lineWidth};
+  Map<String, dynamic> toJson() => {'color': boxColor, 'line_width': lineWidth};
 
   static Future<Stage2Style> load() async {
     try {
       final s = (await SharedPreferences.getInstance()).getString(_prefsKey);
       if (s == null) return standard;
       final j = jsonDecode(s) as Map<String, dynamic>;
-      return Stage2Style(
-        {...defaults, for (final e in (j['colors'] as Map).entries) e.key as String: (e.value as num).toInt()},
-        (j['line_width'] as num?)?.toDouble() ?? standard.lineWidth,
-      );
+      final w = (j['line_width'] as num?)?.toDouble() ?? standard.lineWidth;
+      return Stage2Style((j['color'] as num?)?.toInt() ?? standard.boxColor, standard.lineWidth).withLineWidth(w);
     } catch (_) {
       return standard;
     }
   }
 
-  Future<void> save() async => (await SharedPreferences.getInstance()).setString(_prefsKey, key);
+  Future<void> save() async => (await SharedPreferences.getInstance()).setString(_prefsKey, jsonEncode(toJson()));
 }
