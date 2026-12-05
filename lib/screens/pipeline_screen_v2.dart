@@ -899,15 +899,15 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     if (!canRun) {
       subtitle = 'Run Stage 1 first';
     } else if (!isComplete) {
-      subtitle = 'YOLO well detection on warped plate — or mark 3 wells yourself';
+      subtitle = 'YOLO well detection on warped plate — or mark the corner wells yourself';
     } else if (m2 == null) {
       subtitle = 'Wells detected';
     } else if (!manual) {
       subtitle = 'Automatic detection · ${m2.rows}×${m2.cols} = ${m2.nWells} wells';
     } else if (m2.source == Stage2Meta.sourceHybrid) {
-      subtitle = 'From your 3 wells, refined by the model · ${m2.rows}×${m2.cols} = ${m2.nWells} wells';
+      subtitle = 'From your corner wells, refined by the model · ${m2.rows}×${m2.cols} = ${m2.nWells} wells';
     } else {
-      subtitle = 'Placed from your 3 wells · ${m2.rows}×${m2.cols} = ${m2.nWells} wells';
+      subtitle = 'Placed from your corner wells · ${m2.rows}×${m2.cols} = ${m2.nWells} wells';
     }
 
     return Card(
@@ -982,7 +982,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     if (m2.source == Stage2Meta.sourceGeom) {
       return Padding(
         padding: const EdgeInsets.only(top: 4),
-        child: item('manual', '${m2.nWells} placed from your 3 wells (model not used)'),
+        child: item('manual', '${m2.nWells} placed from your corner wells (model not used)'),
       );
     }
     if (st.isEmpty) return const SizedBox.shrink();
@@ -1013,7 +1013,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
 
   /// Một dòng tóm tắt Stage 2 (snackbar, tiêu đề màn hình xem).
   String _stage2Summary(Stage2Meta m2) {
-    if (m2.source == Stage2Meta.sourceGeom) return '${m2.nWells} wells placed from your 3 wells';
+    if (m2.source == Stage2Meta.sourceGeom) return '${m2.nWells} wells placed from your corner wells';
     final nDet = (m2.stats['n_det'] as num?)?.toInt();
     return nDet == null
         ? '${m2.nWells} wells in grid'

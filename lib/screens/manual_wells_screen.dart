@@ -1,13 +1,16 @@
-/// Stage 2 chỉnh tay: đánh dấu 3 well ① đầu-trái, ② cuối hàng trên cùng (phải), ③ cuối cột trái (dưới)
-/// trên plate đã warp + số well mỗi chiều -> app sinh toàn bộ lưới (khi detect tự động sai).
+/// Stage 2 chỉnh tay: đánh dấu 4 well góc ① đầu-trái, ② cuối hàng trên cùng (phải), ③ cuối cột trái (dưới),
+/// ④ góc đối diện ① trên plate đã warp + số well mỗi chiều -> app sinh toàn bộ lưới (khi detect tự động sai).
 ///
-/// Luồng từng bước: bước ①/②/③ tự phóng tới góc tương ứng của plate; user CHẠM vào well -> box hút vào
-/// detection YOLO gần nhất (chấm xanh = well model tìm được) hoặc box cỡ mặc định, rồi tự sang bước sau.
-/// Bước cuối: xem trước lưới trên cả plate + số well mỗi chiều + xác nhận. Đã có đủ 3 box (từ kết quả tự
-/// động hoặc lần chỉnh trước) -> mở thẳng bước cuối; chạm ①/②/③ (danh sách hoặc box trên ảnh) để làm lại.
+/// Luồng từng bước: mỗi bước tự phóng tới góc tương ứng của plate; user CHẠM vào well -> box hút vào
+/// detection YOLO gần nhất (chấm xanh = well model tìm được) hoặc box cỡ mặc định. Đặt xong thì Ở LẠI bước đó
+/// để xem / chỉnh box; bấm "Confirm" mới sang bước sau.
+/// Bước ④: app đặt sẵn box dự đoán (② + ③ − ①, nét đứt, không hút vào YOLO); user sửa nếu lệch rồi Confirm.
+/// Bước cuối: xem trước lưới trên cả plate + số well mỗi chiều + xác nhận. Đã có đủ 4 box (từ kết quả tự
+/// động hoặc lần chỉnh trước) -> mở thẳng bước cuối; kết quả cũ chỉ có 3 box -> mở ở bước ④.
 ///
-/// Trả về [ManualWells] (px ảnh warp). Lưới 16x24 + "Refine with detector": InferenceService dùng 3 box làm
-/// lưới ban đầu rồi khớp với YOLO (chính xác ~1 px); kích thước khác: lưới thuần hình học từ 3 box.
+/// Trả về [ManualWells] 4 box (px ảnh warp): lưới là homography qua 4 tâm box. Lưới 16x24 + "Refine with
+/// detector": InferenceService dùng làm lưới ban đầu rồi khớp với YOLO (chính xác ~1 px); kích thước khác:
+/// lưới thuần hình học.
 library manual_wells_screen;
 
 export '../utils/manual_wells_logic.dart' show prefillFromGrid;
@@ -48,15 +51,29 @@ double _median(List<double> v) {
 
 class _ManualWellsScreenState extends State<ManualWellsScreen> {
   static const double _hitRadius = 26; // px màn hình
-  static const _review = 3; // bước cuối: xem lại lưới + số well
-  static const _labels = ['①', '②', '③'];
-  static const _titles = ['First well', 'Last well of the top row', 'Last well of the left column'];
-  static const _where = ['top-left corner of the grid', 'right end of that row', 'bottom end of that column'];
-  static const _colors = [Color(0xFFFF9800), Color(0xFF00E5FF), Color(0xFFFF4081)];
+  static const _review = 4; // bước cuối: xem lại lưới + số well
+  static const _labels = ['①', '②', '③', '④'];
+  static const _titles = [
+    'First well',
+    'Last well of the top row',
+    'Last well of the left column',
+    'Last well of the last row'
+  ];
+  static const _where = [
+    'top-left corner of the grid',
+    'right end of that row',
+    'bottom end of that column',
+    'corner opposite to ①'
+  ];
+  static const _colors = [Color(0xFFFF9800), Color(0xFF00E5FF), Color(0xFFFF4081), Color(0xFFB388FF)];
   static const _dotColor = Color(0xFF69F0AE);
 
   final _canvas = PlateEditController();
-  final List<Rect?> _boxes = [null, null, null];
+  final List<Rect?> _boxes = [null, null, null, null];
+
+  /// Box ④ đã được user đặt / kéo / xác nhận. false: box ④ là box dự đoán từ ①②③ (nét đứt), tự tính lại.
+  bool _fourthTouched = false;
+  bool _snapFourthTouched = false;
   int _step = 0;
   int? _n12, _n13;
   bool _countsTouched = false;
@@ -66,7 +83,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
 
   List<Det> _dets = const [];
   bool _detecting = false;
-  late final List<Offset> _expected; // vị trí dự kiến ①②③ theo template lưới -> phóng tới đúng góc
+  late final List<Offset> _expected; // vị trí dự kiến ①②③④ theo template lưới -> phóng tới đúng góc
   late final double _pitch; // bước lưới dự kiến (px ảnh warp)
 
   _Op _op = _Op.none;
@@ -86,10 +103,11 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
     super.initState();
     final m = widget.initial;
     if (m != null) {
-      for (var k = 0; k < 3; k++) {
+      for (var k = 0; k < m.anchors.length && k < 4; k++) {
         final a = m.anchors[k];
         _boxes[k] = Rect.fromLTRB(a[0], a[1], a[2], a[3]);
       }
+      _fourthTouched = m.anchors.length >= 4;
       _n12 = m.n12;
       _n13 = m.n13;
       _refine = m.refine;
@@ -104,8 +122,15 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
       for (final i in [0, cols - 1, (rows - 1) * cols, rows * cols - 1]) Offset(nodes[i][0], nodes[i][1])
     ];
     Offset pick(double Function(Offset) score) => corner.reduce((a, b) => score(a) >= score(b) ? a : b);
-    _expected = [pick((p) => -(p.dx + p.dy)), pick((p) => p.dx - p.dy), pick((p) => p.dy - p.dx)];
-    _step = _nextMissing(2) ?? _review;
+    _expected = [
+      pick((p) => -(p.dx + p.dy)),
+      pick((p) => p.dx - p.dy),
+      pick((p) => p.dy - p.dx),
+      pick((p) => p.dx + p.dy)
+    ];
+    _syncFourth();
+    // Thiếu ①②③ -> bước thiếu đầu tiên; đủ nhưng ④ còn là box dự đoán (kết quả cũ 3 box) -> bước ④; đủ cả 4 -> xem lưới
+    _step = nextMissingStep([for (var k = 0; k < 3; k++) _boxes[k] != null], 2) ?? (_fourthTouched ? _review : 3);
 
     SharedPreferences.getInstance().then((p) {
       if (!mounted) return;
@@ -134,13 +159,11 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
   }
 
   // ── Bước ──────────────────────────────────────────────────────────────────
-  /// Box chưa đặt đầu tiên sau [after] (vòng ①②③), null nếu đủ cả 3.
-  int? _nextMissing(int after) {
-    for (var i = 1; i <= 3; i++) {
-      final k = (after + i) % 3;
-      if (_boxes[k] == null) return k;
-    }
-    return null;
+  /// Box ④ chưa được user đụng tới: luôn bằng box dự đoán từ ①②③ (null khi ①②③ chưa đủ).
+  void _syncFourth() {
+    if (_fourthTouched) return;
+    final a = _boxes[0], b = _boxes[1], c = _boxes[2];
+    _boxes[3] = (a == null || b == null || c == null) ? null : predictedFourthBox(a, b, c, _w, _h);
   }
 
   void _goTo(int step) {
@@ -152,7 +175,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
     _focusStep();
   }
 
-  /// Bước ①②③: phóng tới well đó (box đã có, hoặc vị trí dự kiến), lệch vào trong plate để thấy cả mép
+  /// Bước ①②③④: phóng tới well đó (box đã có, hoặc vị trí dự kiến), lệch vào trong plate để thấy cả mép
   /// plate lẫn vài hàng / cột well; bước cuối: cả plate.
   void _focusStep() {
     if (_step == _review) {
@@ -199,6 +222,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
   // ── Kiểm tra ──────────────────────────────────────────────────────────────
   (List<String>, List<String>) _check() {
     final missing = [for (var k = 0; k < 3; k++) if (_boxes[k] == null) _labels[k]];
+    if (missing.isEmpty && _boxes[3] == null) missing.add(_labels[3]);
     if (missing.isNotEmpty) return (['mark well ${missing.join(' ')}'], <String>[]);
     final c = [for (final b in _boxes) b!.center];
     final e1 = c[1] - c[0], e2 = c[2] - c[0];
@@ -206,6 +230,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
     if (e1.distance < 1 || e2.distance < 1) return (['boxes overlap'], warns);
     final ang = math.acos(((e1.dx * e2.dx + e1.dy * e2.dy) / (e1.distance * e2.distance)).clamp(-1.0, 1.0)) * 180 / math.pi;
     if (ang < 60 || ang > 120) errors.add('② and ③ must be on different sides of ① (angle ${ang.round()}°)');
+    if (!anchorsConvex(c[0], c[1], c[2], c[3])) errors.add('④ must be the corner opposite to ①');
     final (n12, n13) = _counts;
     final ratio = (e1.distance / (n12 - 1)) / (e2.distance / (n13 - 1));
     if (ratio < _cfg.manualPitchRatioMin || ratio > _cfg.manualPitchRatioMax) {
@@ -243,6 +268,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
   void _onStart(Offset src, PlateView v) {
     _lastScale = v.scale;
     _snap = List.of(_boxes);
+    _snapFourthTouched = _fourthTouched;
     _downSrc = _clamp(src);
     _downScreen = v.toScreen(src);
     _maxMove = 0;
@@ -250,7 +276,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
       _op = _Op.none;
       _editK = null;
       if (_step < _review) {
-        // Bước ①②③: góc box -> đổi cỡ; trong box -> dời; chỗ trống -> box mới (chạm hoặc kéo để vẽ).
+        // Bước ①②③④: góc box -> đổi cỡ; trong box -> dời; chỗ trống -> box mới (chạm hoặc kéo để vẽ).
         // Chỉ box của bước hiện tại sửa được, box khác không bị đụng nhầm khi đặt well kề bên.
         final a = _boxes[_step];
         if (a != null) {
@@ -273,11 +299,12 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         _op = _Op.draw;
         _editK = _step;
         _start = _downSrc;
+        if (_step == 3) _fourthTouched = true;
         _boxes[_step] = Rect.fromPoints(_start, _start);
         return;
       }
       // Bước cuối: kéo box để tinh chỉnh (lưới xem trước chạy theo), chạm box -> làm lại bước đó
-      for (var k = 0; k < 3; k++) {
+      for (var k = 0; k < 4; k++) {
         final b = _boxes[k];
         if (b != null && b.inflate(8 / v.scale).contains(src)) {
           _op = _Op.move;
@@ -305,6 +332,11 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         case _Op.none:
           return;
       }
+      if (k == 3) {
+        _fourthTouched = true;
+      } else {
+        _syncFourth();
+      }
       _dirty = true;
     });
   }
@@ -313,33 +345,43 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
     final k = _editK, op = _op;
     final tap = _maxMove < 10;
     int? next;
+    var placed = false;
     setState(() {
       _op = _Op.none;
       _editK = null;
       if (k == null) return;
       if (_step < _review) {
-        // Chạm (kể cả chạm vào box cũ) = đặt box tại điểm chạm; kéo chỗ trống = box vẽ tay. Xong -> bước sau.
+        // Chạm (kể cả chạm vào box cũ) = đặt box tại điểm chạm; kéo chỗ trống = box vẽ tay.
+        // KHÔNG tự sang bước sau: user xem / chỉnh box rồi bấm Confirm.
         if (op == _Op.draw || (op == _Op.move && tap)) {
           final b = _boxes[k];
           if (op == _Op.move || b == null || b.width * _lastScale < 10 || b.height * _lastScale < 10) _place(k, _downSrc);
+          if (k == 3) _fourthTouched = true;
           _dirty = true;
-          next = _nextMissing(k) ?? _review;
+          placed = true;
         }
+        if (k < 3) _syncFourth();
       } else if (op == _Op.move && tap) {
         _boxes[k] = _snap![k];
+        _fourthTouched = _snapFourthTouched;
         next = k;
       }
     });
     final n = next;
-    if (n != null) _goTo(n);
+    if (n != null) {
+      _goTo(n);
+    } else if (placed) {
+      _focusStep(); // đưa khung nhìn về box vừa đặt
+    }
   }
 
   void _onCancel() => setState(() {
         final s = _snap;
         if (s != null) {
-          for (var k = 0; k < 3; k++) {
+          for (var k = 0; k < 4; k++) {
             _boxes[k] = s[k];
           }
+          _fourthTouched = _snapFourthTouched;
         }
         _op = _Op.none;
         _editK = null;
@@ -347,9 +389,10 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
 
   void _startOver() {
     setState(() {
-      for (var k = 0; k < 3; k++) {
+      for (var k = 0; k < 4; k++) {
         _boxes[k] = null;
       }
+      _fourthTouched = false;
       _dirty = true;
     });
     _goTo(0);
@@ -378,17 +421,20 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         canvas.drawRect(Rect.fromPoints(v.toScreen(Offset(b[0], b[1])), v.toScreen(Offset(b[2], b[3]))), p);
       }
     }
-    for (var k = 0; k < 3; k++) {
+    for (var k = 0; k < 4; k++) {
       final b = _boxes[k];
       if (b == null) continue;
       final current = k == _step;
       final r = Rect.fromPoints(v.toScreen(b.topLeft), v.toScreen(b.bottomRight));
-      canvas.drawRect(
-          r,
-          Paint()
-            ..color = _colors[k]
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = current ? 3 : 2);
+      final stroke = Paint()
+        ..color = _colors[k]
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = current ? 3 : 2;
+      if (k == 3 && !_fourthTouched) {
+        _dashedRect(canvas, r, stroke); // box ④ dự đoán, chưa được user xác nhận
+      } else {
+        canvas.drawRect(r, stroke);
+      }
       final tp = TextPainter(
         text: TextSpan(
             text: _labels[k],
@@ -404,6 +450,23 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         }
       }
     }
+  }
+
+  void _dashedRect(Canvas canvas, Rect r, Paint p) {
+    const dash = 7.0, gap = 5.0;
+    void line(Offset a, Offset b) {
+      final len = (b - a).distance;
+      if (len <= 0) return;
+      final dir = (b - a) / len;
+      for (var t = 0.0; t < len; t += dash + gap) {
+        canvas.drawLine(a + dir * t, a + dir * math.min(t + dash, len), p);
+      }
+    }
+
+    line(r.topLeft, r.topRight);
+    line(r.topRight, r.bottomRight);
+    line(r.bottomRight, r.bottomLeft);
+    line(r.bottomLeft, r.topLeft);
   }
 
   Future<void> _confirm() async {
@@ -431,11 +494,11 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
   }
 
   // ── Panel ─────────────────────────────────────────────────────────────────
-  Color _stepColor(int k) => k < 3 ? _colors[k] : Colors.teal;
+  Color _stepColor(int k) => k < _review ? _colors[k] : Colors.teal;
 
   Widget _stepTile(int k) {
     final active = _step == k;
-    final done = k < 3 && _boxes[k] != null;
+    final done = k < _review && _boxes[k] != null && (k < 3 || _fourthTouched);
     final color = _stepColor(k);
     return Padding(
       padding: const EdgeInsets.only(bottom: 3),
@@ -455,13 +518,13 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
               height: 20,
               alignment: Alignment.center,
               decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-              child: k < 3
+              child: k < _review
                   ? Text('${k + 1}', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black))
                   : const Icon(Icons.grid_on, size: 12, color: Colors.white),
             ),
             const SizedBox(width: 8),
             Expanded(
-              child: Text(k < 3 ? _titles[k] : 'Check grid & confirm',
+              child: Text(k < _review ? _titles[k] : 'Check grid & confirm',
                   style: TextStyle(fontSize: 12, fontWeight: active ? FontWeight.w700 : FontWeight.normal)),
             ),
             if (done) const Icon(Icons.check, size: 16, color: Colors.green),
@@ -501,8 +564,12 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
       );
 
   List<Widget> _placeBody(int k) => [
-        Text('Tap the ${_titles[k].toLowerCase()} — ${_where[k]}.',
+        Text(
+            k == 3 && !_fourthTouched
+                ? 'Check the dashed box: it should sit on the ${_titles[k].toLowerCase()} — ${_where[k]}.'
+                : 'Tap the ${_titles[k].toLowerCase()} — ${_where[k]}.',
             style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+        if (k == 3 && !_fourthTouched) _hint('Predicted from ①②③. If it is off, tap the right well or drag the box.'),
         if (_detecting)
           _hint('Finding wells…')
         else if (_dets.isNotEmpty)
@@ -510,13 +577,19 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         else
           _hint('Your tap places a box on that well.'),
         if (_boxes[k] != null) _hint('Wrong well? Just tap the right one. Drag the box to move it, its corners to resize.'),
+        if (_boxes[k] != null) _hint('Happy with the box? Press Confirm to go on.'),
         const SizedBox(height: 6),
         Row(children: [
           if (k > 0) TextButton(onPressed: () => _goTo(k - 1), child: const Text('Back')),
           const Spacer(),
           FilledButton.tonal(
-            onPressed: _boxes[k] != null ? () => _goTo(k < 2 ? k + 1 : _review) : null,
-            child: Text(k < 2 ? 'Next' : 'Check grid'),
+            onPressed: _boxes[k] != null
+                ? () {
+                    if (k == 3) _fourthTouched = true;
+                    _goTo(k + 1);
+                  }
+                : null,
+            child: Text(k < 3 ? 'Confirm' : 'Confirm & check grid'),
           ),
         ]),
       ];
@@ -527,7 +600,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
     final hybrid = _hybridPossible;
     return [
       const Text('Every white box should sit on a well.', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-      _hint('Tap ①②③ on the photo to redo one, or drag it to fine-tune.'),
+      _hint('Tap ①②③④ on the photo to redo one, or drag it to fine-tune.'),
       const SizedBox(height: 4),
       _stepper('Wells in the top row (① → ②)', n12, (v) => _setCounts(v, n13)),
       _stepper('Wells in the left column (① → ③)', n13, (v) => _setCounts(n12, v)),
@@ -548,7 +621,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         subtitle: Text(
             hybrid
                 ? 'Snap the grid to wells found by the model (recommended)'
-                : 'Only for ${_cfg.rows}×${_cfg.cols} plates — boxes will be placed from your 3 wells',
+                : 'Only for ${_cfg.rows}×${_cfg.cols} plates — boxes will be placed from your corner wells',
             style: const TextStyle(fontSize: 10)),
       ),
       for (final e in errors) _note(Icons.error_outline, Colors.red, e),
@@ -632,7 +705,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
                   },
                 ),
                 TextButton.icon(
-                  onPressed: () => HelpExample.show(context, 'assets/help/wells_example.jpg', 'Which 3 wells to mark'),
+                  onPressed: () => HelpExample.show(context, 'assets/help/wells_example.jpg', 'Which 4 wells to mark'),
                   icon: const Icon(Icons.photo_outlined, size: 16),
                   label: const Text('Example on a real plate', style: TextStyle(fontSize: 12)),
                 ),
@@ -661,7 +734,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
   }
 }
 
-/// Sơ đồ plate nhỏ trong panel: lưới nx x ny chấm, 3 well ①②③ tô màu (bước hiện tại có viền trắng);
+/// Sơ đồ plate nhỏ trong panel: lưới nx x ny chấm, 4 well ①②③④ tô màu (bước hiện tại có viền trắng);
 /// bước cuối thêm số well mỗi chiều.
 class _WellsDiagram extends StatelessWidget {
   final int nx, ny, step;
@@ -717,7 +790,7 @@ class _DiagramPainter extends CustomPainter {
         canvas.drawCircle(at(c, r), rd, dot);
       }
     }
-    if (step == 3) {
+    if (step == 4) {
       final line = Paint()
         ..color = Colors.white70
         ..strokeWidth = 1.5;
@@ -726,8 +799,8 @@ class _DiagramPainter extends CustomPainter {
       _text(canvas, '$nx', (at(0, 0) + at(nx - 1, 0)) / 2, 10, Colors.white, bg: Colors.black87);
       _text(canvas, '$ny', (at(0, 0) + at(0, ny - 1)) / 2, 10, Colors.white, bg: Colors.black87);
     }
-    final pos = [at(0, 0), at(nx - 1, 0), at(0, ny - 1)];
-    for (var k = 0; k < 3; k++) {
+    final pos = [at(0, 0), at(nx - 1, 0), at(0, ny - 1), at(nx - 1, ny - 1)];
+    for (var k = 0; k < 4; k++) {
       final current = k == step;
       final r = current ? math.max(7.0, cell * 0.9) : math.max(5.5, cell * 0.7);
       canvas.drawCircle(pos[k], r, Paint()..color = _colors[k].withValues(alpha: current || done[k] ? 1 : 0.5));
