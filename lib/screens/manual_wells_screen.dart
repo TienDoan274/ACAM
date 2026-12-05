@@ -10,29 +10,19 @@
 /// lưới ban đầu rồi khớp với YOLO (chính xác ~1 px); kích thước khác: lưới thuần hình học từ 3 box.
 library manual_wells_screen;
 
+export '../utils/manual_wells_logic.dart' show prefillFromGrid;
+
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/stage_meta.dart';
+import '../utils/manual_wells_logic.dart';
 import '../utils/pipeline_config.dart';
 import '../utils/well_grid.dart';
 import '../widgets/help_example.dart';
 import '../widgets/plate_edit_canvas.dart';
-
-/// Điền sẵn ①②③ từ lưới đã có (vd. kết quả tự động): 4 well góc của lưới -> chọn theo vị trí trên ảnh.
-ManualWells? prefillFromGrid(List<Map<String, dynamic>> boxes, int rows, int cols) {
-  if (boxes.length != rows * cols || rows < 2 || cols < 2) return null;
-  final idx = [0, cols - 1, (rows - 1) * cols, rows * cols - 1];
-  Offset c(int i) => Offset(((boxes[i]['x1'] as num) + (boxes[i]['x2'] as num)) / 2,
-      ((boxes[i]['y1'] as num) + (boxes[i]['y2'] as num)) / 2);
-  int pick(double Function(Offset) score) => idx.reduce((a, b) => score(c(a)) >= score(c(b)) ? a : b);
-  final tl = pick((p) => -(p.dx + p.dy)), tr = pick((p) => p.dx - p.dy), bl = pick((p) => p.dy - p.dx);
-  List<double> box(int i) => [for (final k in ['x1', 'y1', 'x2', 'y2']) (boxes[i][k] as num).toDouble()];
-  final sameRow = tl ~/ cols == tr ~/ cols;
-  return ManualWells([box(tl), box(tr), box(bl)], sameRow ? cols : rows, sameRow ? rows : cols, true);
-}
 
 class ManualWellsScreen extends StatefulWidget {
   final EditImage image; // plate đã warp
