@@ -12,7 +12,8 @@
 ///      nút không có detection -> nội suy từ lưới. Detection thừa (FP) bị loại.
 /// Không đánh index A1..P24 — app chỉ cần đủ 384 well.
 ///
-/// Chế độ tay (khi tự động sai): 3 box ①②③ + số well mỗi chiều -> [WellGrid.anchorHomography].
+/// Chế độ tay (khi tự động sai): 3 box ①②③ (+ tuỳ chọn ④ góc đối diện ①) + số well mỗi chiều ->
+/// [WellGrid.anchorHomography] (3 box: affine; 4 box: homography).
 /// 16x24: H ban đầu cho [WellGrid.complete] (lai với YOLO, [WellGrid.fromAnchorsRefined]);
 /// kích thước khác / tắt YOLO: [WellGrid.fromAnchors] (thuần hình học, rows x cols bất kỳ).
 library well_grid;
@@ -440,27 +441,75 @@ class WellGrid {
   /// Số well nhập tay đúng lưới cấu hình (hướng nào cũng được) -> tinh chỉnh được bằng YOLO.
   bool isHybridCounts(int n12, int n13) => (n12 == p.cols && n13 == p.rows) || (n12 == p.rows && n13 == p.cols);
 
-  /// -> (H, cols, rows): affine dạng đóng lưới (c, r) -> px. n12 = số well ①→② (kể cả 2 đầu), n13 = ①→③.
-  /// Trục c là trục có p.cols well: nếu (n12, n13) == (rows, cols) (plate dọc) thì c theo ①→③.
-  (Mat3, int, int) anchorHomography(List<List<double>> anchors, int n12, int n13) {
-    final (c, _) = anchorCentersWh(anchors);
+  /// -> (toạ độ lưới (c, r) của k box đầu trong ①②③④, cols, rows). n12 = số well ①→② (kể cả 2 đầu), n13 = ①→③.
+  /// Trục c là trục có p.cols well: nếu (n12, n13) == (rows, cols) (plate dọc) thì c theo ①→③, r theo ①→②.
+  /// ④ luôn là góc (cols-1, rows-1). (= acam.grid.anchor_lattice_corners)
+  (List<List<double>>, int, int) anchorLatticeCorners(int n12, int n13, int k) {
     int cols, rows;
-    List<double> ex, ey;
+    List<List<double>> corn;
     if (n12 == p.rows && n13 == p.cols) {
       cols = n13;
       rows = n12;
-      ex = [(c[2][0] - c[0][0]) / (cols - 1), (c[2][1] - c[0][1]) / (cols - 1)];
-      ey = [(c[1][0] - c[0][0]) / (rows - 1), (c[1][1] - c[0][1]) / (rows - 1)];
+      corn = [
+        [0, 0],
+        [0, rows - 1.0],
+        [cols - 1.0, 0],
+        [cols - 1.0, rows - 1.0]
+      ];
     } else {
       cols = n12;
       rows = n13;
+      corn = [
+        [0, 0],
+        [cols - 1.0, 0],
+        [0, rows - 1.0],
+        [cols - 1.0, rows - 1.0]
+      ];
+    }
+    return (corn.sublist(0, k), cols, rows);
+  }
+
+  /// -> (H, cols, rows): lưới (c, r) -> px. 3 box: affine dạng đóng; 4 box: homography qua đúng 4 tâm box.
+  (Mat3, int, int) anchorHomography(List<List<double>> anchors, int n12, int n13) {
+    final (c, _) = anchorCentersWh(anchors);
+    final (corn, cols, rows) = anchorLatticeCorners(n12, n13, c.length);
+    if (c.length == 4) return (fitHomography(corn, c), cols, rows);
+    List<double> ex, ey;
+    if (n12 == p.rows && n13 == p.cols) {
+      ex = [(c[2][0] - c[0][0]) / (cols - 1), (c[2][1] - c[0][1]) / (cols - 1)];
+      ey = [(c[1][0] - c[0][0]) / (rows - 1), (c[1][1] - c[0][1]) / (rows - 1)];
+    } else {
       ex = [(c[1][0] - c[0][0]) / (cols - 1), (c[1][1] - c[0][1]) / (cols - 1)];
       ey = [(c[2][0] - c[0][0]) / (rows - 1), (c[2][1] - c[0][1]) / (rows - 1)];
     }
     return ([ex[0], ey[0], c[0][0], ex[1], ey[1], c[0][1], 0, 0, 1], cols, rows);
   }
 
-  /// Thuần hình học: rows x cols box đều nhau, kích thước = trung bình 3 box tay; detected = false.
+  /// Bước lưới (px) của lưới tay. 3 box (affine): [affinePitch] như trước; 4 box (homography): trung bình
+  /// khoảng cách 2 nút kề nhau của lưới rows x cols qua H. (= acam.grid.anchor_grid_pitch)
+  double anchorGridPitch(Mat3 H, int cols, int rows, int k) {
+    if (k == 3) return affinePitch(H);
+    var sx = 0.0, sy = 0.0;
+    var nx = 0, ny = 0;
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        final a = applyH(H, c.toDouble(), r.toDouble());
+        if (c + 1 < cols) {
+          final b = applyH(H, c + 1.0, r.toDouble());
+          sx += math.sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
+          nx++;
+        }
+        if (r + 1 < rows) {
+          final b = applyH(H, c.toDouble(), r + 1.0);
+          sy += math.sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
+          ny++;
+        }
+      }
+    }
+    return (sx / nx + sy / ny) / 2;
+  }
+
+  /// Thuần hình học: rows x cols box, kích thước = trung bình các box tay (3 hoặc 4); detected = false.
   GridResult fromAnchors(List<List<double>> anchors, int n12, int n13) {
     final (H, cols, rows) = anchorHomography(anchors, n12, n13);
     final (_, wh) = anchorCentersWh(anchors);
@@ -473,7 +522,7 @@ class WellGrid {
       }
     }
     final n = rows * cols;
-    final pt = affinePitch(H);
+    final pt = anchorGridPitch(H, cols, rows, anchors.length);
     return GridResult(boxes, List.filled(n, 0.0), List.filled(n, false), List.filled(n, false), List.filled(n, -1), pt, 0,
         [0, 0],
         rows: rows, cols: cols);
@@ -503,11 +552,12 @@ class WellGrid {
     return out;
   }
 
-  /// Lai: 3 box tay hút về YOLO -> lưới ban đầu -> ghép / fit / dịch ±1 / snap với YOLO như tự động.
+  /// Lai: các box tay (3 hoặc 4) hút về YOLO -> lưới ban đầu -> ghép / fit / dịch ±1 / snap với YOLO như tự động.
   /// Chỉ khi [isHybridCounts].
   GridResult fromAnchorsRefined(List<Det> dets, double imgW, double imgH, List<List<double>> anchors, int n12, int n13) {
-    final (H, _, _) = anchorHomography(anchors, n12, n13);
-    final (H0, _, _) = anchorHomography(snapAnchors(anchors, dets, affinePitch(H)), n12, n13);
+    final (H, cols, rows) = anchorHomography(anchors, n12, n13);
+    final pt = anchorGridPitch(H, cols, rows, anchors.length);
+    final (H0, _, _) = anchorHomography(snapAnchors(anchors, dets, pt), n12, n13);
     final (_, wh) = anchorCentersWh(anchors);
     return complete(dets, imgW, imgH, initH: H0, fallbackWh: wh);
   }
@@ -516,7 +566,7 @@ class WellGrid {
 /// Bước lưới (px) của H affine: trung bình độ dài 2 vector trục.
 double affinePitch(Mat3 H) => (math.sqrt(H[0] * H[0] + H[3] * H[3]) + math.sqrt(H[1] * H[1] + H[4] * H[4])) / 2;
 
-/// 3 box [x1,y1,x2,y2] -> (tâm, [w, h] trung bình).
+/// Các box tay [x1,y1,x2,y2] (3 hoặc 4) -> (tâm, [w, h] trung bình).
 (List<List<double>>, List<double>) anchorCentersWh(List<List<double>> anchors) {
   final c = [for (final b in anchors) [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]];
   var w = 0.0, h = 0.0;
