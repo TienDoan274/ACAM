@@ -168,9 +168,12 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
 
   void _goTo(int step) {
     setState(() {
+      // Nút của panel bấm được bằng ngón thứ hai khi ngón đầu còn đặt trên canvas: chốt thao tác đang dở trước
+      // (box đang đặt được hoàn tất như khi nhấc tay, không để lại box cỡ 0), rồi bỏ ảnh chụp trạng thái để ngón
+      // còn trên canvas không hoàn tác được bước vừa chốt.
+      _finishOp();
+      _snap = null;
       _step = step;
-      _op = _Op.none;
-      _editK = null;
     });
     _focusStep();
   }
@@ -211,8 +214,14 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         _dirty = true;
       });
 
-  List<List<double>>? get _anchors =>
-      _boxes.any((b) => b == null) ? null : [for (final b in _boxes) [b!.left, b.top, b.right, b.bottom]];
+  /// Box dùng để dựng lưới (xem trước và kết quả "Use this grid"). ④ còn là box dự đoán (user chưa đặt, chưa
+  /// Confirm) thì chỉ dùng ①②③: lưới affine như bản 3 box — box dự đoán chính là góc thứ 4 của hình bình hành
+  /// đó nên không thêm thông tin, và chế độ lai không hút một box chưa ai kiểm vào YOLO. Kết quả cũ 3 box mở lại
+  /// rồi dùng luôn vì vậy cho đúng lưới cũ.
+  List<List<double>>? get _anchors {
+    final used = _boxes.take(_fourthTouched ? 4 : 3);
+    return used.any((b) => b == null) ? null : [for (final b in used) [b!.left, b.top, b.right, b.bottom]];
+  }
 
   bool get _hybridPossible {
     final (n12, n13) = _counts;
@@ -230,7 +239,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
     if (e1.distance < 1 || e2.distance < 1) return (['boxes overlap'], warns);
     final ang = math.acos(((e1.dx * e2.dx + e1.dy * e2.dy) / (e1.distance * e2.distance)).clamp(-1.0, 1.0)) * 180 / math.pi;
     if (ang < 60 || ang > 120) errors.add('② and ③ must be on different sides of ① (angle ${ang.round()}°)');
-    if (!anchorsConvex(c[0], c[1], c[2], c[3])) errors.add('④ must be the corner opposite to ①');
+    if (_fourthTouched && !anchorsConvex(c[0], c[1], c[2], c[3])) errors.add('④ must be the corner opposite to ①');
     final (n12, n13) = _counts;
     final ratio = (e1.distance / (n12 - 1)) / (e2.distance / (n13 - 1));
     if (ratio < _cfg.manualPitchRatioMin || ratio > _cfg.manualPitchRatioMax) {
@@ -242,9 +251,15 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
   // ── Chỉnh sửa ─────────────────────────────────────────────────────────────
   Offset _clamp(Offset p) => Offset(p.dx.clamp(0.0, _w - 1), p.dy.clamp(0.0, _h - 1));
 
-  double get _defaultSide {
+  /// Cạnh box mặc định khi chạm ở chỗ không có chấm YOLO: trung vị box YOLO; không có thì trung bình các box
+  /// tay đã đặt — trừ box [k] đang đặt (lúc này còn là hình cỡ 0 tại điểm chạm) và box dự đoán ④; không có nữa
+  /// thì 0.8 bước lưới.
+  double _defaultSide(int k) {
     if (_dets.isNotEmpty) return _median([for (final d in _dets) ((d.x2 - d.x1) + (d.y2 - d.y1)) / 2]);
-    final set = _boxes.whereType<Rect>().toList();
+    final set = [
+      for (var i = 0; i < 4; i++)
+        if (i != k && _boxes[i] != null && (i < 3 || _fourthTouched)) _boxes[i]!
+    ];
     if (set.isNotEmpty) return set.map((r) => (r.width + r.height) / 2).reduce((a, b) => a + b) / set.length;
     return 0.8 * _pitch;
   }
@@ -262,7 +277,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
     }
     _boxes[k] = best != null
         ? Rect.fromLTRB(best.x1, best.y1, best.x2, best.y2)
-        : Rect.fromCenter(center: p, width: _defaultSide, height: _defaultSide);
+        : Rect.fromCenter(center: p, width: _defaultSide(k), height: _defaultSide(k));
   }
 
   void _onStart(Offset src, PlateView v) {
@@ -341,32 +356,42 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
     });
   }
 
-  void _onEnd() {
+  /// Kết thúc thao tác đang dở trên canvas như khi nhấc tay (không gọi setState). Trả (bước cần mở lại khi chạm
+  /// 1 box ở màn xem lưới, có vừa đặt box hay không).
+  (int?, bool) _finishOp() {
     final k = _editK, op = _op;
     final tap = _maxMove < 10;
     int? next;
     var placed = false;
-    setState(() {
-      _op = _Op.none;
-      _editK = null;
-      if (k == null) return;
-      if (_step < _review) {
-        // Chạm (kể cả chạm vào box cũ) = đặt box tại điểm chạm; kéo chỗ trống = box vẽ tay.
-        // KHÔNG tự sang bước sau: user xem / chỉnh box rồi bấm Confirm.
-        if (op == _Op.draw || (op == _Op.move && tap)) {
-          final b = _boxes[k];
-          if (op == _Op.move || b == null || b.width * _lastScale < 10 || b.height * _lastScale < 10) _place(k, _downSrc);
-          if (k == 3) _fourthTouched = true;
-          _dirty = true;
-          placed = true;
-        }
-        if (k < 3) _syncFourth();
-      } else if (op == _Op.move && tap) {
-        _boxes[k] = _snap![k];
-        _fourthTouched = _snapFourthTouched;
-        next = k;
+    _op = _Op.none;
+    _editK = null;
+    if (k == null) return (null, false);
+    if (_step < _review) {
+      // Chạm (kể cả chạm vào box cũ) = đặt box tại điểm chạm; kéo chỗ trống = box vẽ tay.
+      // KHÔNG tự sang bước sau: user xem / chỉnh box rồi bấm Confirm.
+      if (op == _Op.draw || (op == _Op.move && tap)) {
+        final b = _boxes[k];
+        if (op == _Op.move || b == null || b.width * _lastScale < 10 || b.height * _lastScale < 10) _place(k, _downSrc);
+        if (k == 3) _fourthTouched = true;
+        _dirty = true;
+        placed = true;
       }
-    });
+      if (k < 3) _syncFourth();
+    } else if (op == _Op.move && tap) {
+      final s = _snap;
+      if (s != null) {
+        _boxes[k] = s[k];
+        _fourthTouched = _snapFourthTouched;
+      }
+      next = k;
+    }
+    return (next, placed);
+  }
+
+  void _onEnd() {
+    int? next;
+    var placed = false;
+    setState(() => (next, placed) = _finishOp());
     final n = next;
     if (n != null) {
       _goTo(n);
@@ -389,6 +414,10 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
 
   void _startOver() {
     setState(() {
+      // Bỏ luôn thao tác đang dở (ngón còn trên canvas): không chốt, không hoàn tác được về các box vừa xoá
+      _op = _Op.none;
+      _editK = null;
+      _snap = null;
       for (var k = 0; k < 4; k++) {
         _boxes[k] = null;
       }
@@ -579,9 +608,9 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         if (_boxes[k] != null) _hint('Wrong well? Just tap the right one. Drag the box to move it, its corners to resize.'),
         if (_boxes[k] != null) _hint('Happy with the box? Press Confirm to go on.'),
         const SizedBox(height: 6),
-        Row(children: [
+        // Wrap, không phải Row: "Back" + "Confirm & check grid" rộng hơn panel 240 px -> tự xuống dòng thay vì tràn
+        Wrap(alignment: k > 0 ? WrapAlignment.spaceBetween : WrapAlignment.end, runSpacing: 4, children: [
           if (k > 0) TextButton(onPressed: () => _goTo(k - 1), child: const Text('Back')),
-          const Spacer(),
           FilledButton.tonal(
             onPressed: _boxes[k] != null
                 ? () {
