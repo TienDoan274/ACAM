@@ -42,4 +42,29 @@ void main() {
     expect(nextMissingStep([true, true, true, false], 2), 3);
     expect(nextMissingStep([true, true, true, true], 3), isNull);
   });
+
+  group('grabBox (px man hinh, ban kinh bat goc 26)', () {
+    (BoxGrab, int) g(Rect box, double x, double y) => grabBox(box, Offset(x, y), radius: 26);
+    // Box nhỏ như trên điện thoại ở mức phóng của bước ①②③④ (~30 px): cả box nằm trong bán kính bắt góc
+    const small = Rect.fromLTWH(100, 100, 30, 30);
+    test('box nho: cham giua box la doi, khong phai doi co', () {
+      expect(g(small, 115, 115).$1, BoxGrab.move);
+      expect(g(small, 108, 108).$1, BoxGrab.move);
+    });
+    test('box nho: sat goc ben trong, hoac ngoai box gan goc -> doi co dung goc do', () {
+      expect(g(small, 103, 103), (BoxGrab.resize, 0));
+      expect(g(small, 140, 140), (BoxGrab.resize, 2));
+      expect(g(small, 95, 112), (BoxGrab.resize, 0));
+      expect(g(small, 138, 96), (BoxGrab.resize, 1));
+      expect(g(small, 96, 136), (BoxGrab.resize, 3));
+    });
+    test('xa box -> none', () => expect(g(small, 200, 200).$1, BoxGrab.none));
+    test('box lon: vung goc van la 26 px, con lai trong box la doi', () {
+      const big = Rect.fromLTWH(100, 100, 200, 200);
+      expect(g(big, 110, 110), (BoxGrab.resize, 0));
+      expect(g(big, 120, 120).$1, BoxGrab.move);
+      expect(g(big, 305, 200).$1, BoxGrab.move); // ngoài mép 5 px: vẫn tính là chạm box
+      expect(g(big, 312, 200).$1, BoxGrab.none);
+    });
+  });
 }

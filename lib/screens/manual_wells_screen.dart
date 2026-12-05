@@ -88,7 +88,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
 
   _Op _op = _Op.none;
   int? _editK; // box đang sửa
-  Offset _start = Offset.zero, _moveOffset = Offset.zero;
+  Offset _start = Offset.zero, _moveOffset = Offset.zero, _grabOffset = Offset.zero;
   Offset _downSrc = Offset.zero, _downScreen = Offset.zero;
   double _maxMove = 0; // px màn hình: < 10 -> chạm, không phải kéo
   double _lastScale = 1;
@@ -296,15 +296,16 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         final a = _boxes[_step];
         if (a != null) {
           final corners = [a.topLeft, a.topRight, a.bottomRight, a.bottomLeft];
-          for (var i = 0; i < 4; i++) {
-            if ((v.toScreen(corners[i]) - _downScreen).distance < _hitRadius) {
-              _op = _Op.resize;
-              _editK = _step;
-              _start = corners[(i + 2) % 4]; // góc đối diện đứng yên
-              return;
-            }
+          final (grab, i) = grabBox(Rect.fromPoints(v.toScreen(a.topLeft), v.toScreen(a.bottomRight)), _downScreen,
+              radius: _hitRadius);
+          if (grab == BoxGrab.resize) {
+            _op = _Op.resize;
+            _editK = _step;
+            _start = corners[(i + 2) % 4]; // góc đối diện đứng yên
+            _grabOffset = corners[i] - src; // góc đi theo ngón tay, không nhảy tới điểm chạm
+            return;
           }
-          if (a.inflate(8 / v.scale).contains(src)) {
+          if (grab == BoxGrab.move) {
             _op = _Op.move;
             _editK = _step;
             _moveOffset = a.topLeft - src;
@@ -314,6 +315,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
         _op = _Op.draw;
         _editK = _step;
         _start = _downSrc;
+        _grabOffset = Offset.zero;
         if (_step == 3) _fourthTouched = true;
         _boxes[_step] = Rect.fromPoints(_start, _start);
         return;
@@ -339,7 +341,7 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
       switch (_op) {
         case _Op.draw:
         case _Op.resize:
-          _boxes[k] = Rect.fromPoints(_start, _clamp(src));
+          _boxes[k] = Rect.fromPoints(_start, _clamp(src + _grabOffset));
         case _Op.move:
           final b = _boxes[k];
           if (b == null) return;
@@ -367,11 +369,11 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
     _editK = null;
     if (k == null) return (null, false);
     if (_step < _review) {
-      // Chạm (kể cả chạm vào box cũ) = đặt box tại điểm chạm; kéo chỗ trống = box vẽ tay.
+      // Chạm (kể cả chạm vào box cũ hay sát góc của nó) = đặt box tại điểm chạm; kéo chỗ trống = box vẽ tay.
       // KHÔNG tự sang bước sau: user xem / chỉnh box rồi bấm Confirm.
-      if (op == _Op.draw || (op == _Op.move && tap)) {
+      if (op == _Op.draw || tap) {
         final b = _boxes[k];
-        if (op == _Op.move || b == null || b.width * _lastScale < 10 || b.height * _lastScale < 10) _place(k, _downSrc);
+        if (op != _Op.draw || b == null || b.width * _lastScale < 10 || b.height * _lastScale < 10) _place(k, _downSrc);
         if (k == 3) _fourthTouched = true;
         _dirty = true;
         placed = true;

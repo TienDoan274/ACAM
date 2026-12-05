@@ -47,6 +47,26 @@ bool anchorsConvex(Offset c1, Offset c2, Offset c3, Offset c4) {
   return true;
 }
 
+/// Chạm vào box đang sửa: bắt góc để đổi cỡ, bắt thân box để dời, hay không trúng box.
+enum BoxGrab { resize, move, none }
+
+/// Điểm chạm [p] so với [box] (cùng là px màn hình). Trả (kiểu, chỉ số góc 0..3 = trên-trái, trên-phải, dưới-phải,
+/// dưới-trái; chỉ có nghĩa khi đổi cỡ).
+///  - Ngoài box: cách một góc dưới [radius] -> đổi cỡ góc gần nhất.
+///  - Trong box: vùng góc co lại còn 0.3 cạnh ngắn (tối đa [radius]). Ở mức phóng của bước ①②③④ box trên điện
+///    thoại chỉ ~30 px, nhỏ hơn [radius]: không co thì mọi điểm trong box đều là "bắt góc", không dời box được.
+///  - Còn lại, trong box nới thêm [slack] -> dời.
+(BoxGrab, int) grabBox(Rect box, Offset p, {required double radius, double slack = 8}) {
+  final corners = [box.topLeft, box.topRight, box.bottomRight, box.bottomLeft];
+  var best = 0;
+  for (var i = 1; i < 4; i++) {
+    if ((corners[i] - p).distance < (corners[best] - p).distance) best = i;
+  }
+  final limit = box.contains(p) ? (0.3 * box.shortestSide).clamp(0.0, radius) : radius;
+  if ((corners[best] - p).distance < limit) return (BoxGrab.resize, best);
+  return (box.inflate(slack).contains(p) ? BoxGrab.move : BoxGrab.none, best);
+}
+
 /// Bước chưa đặt box đầu tiên sau [after] (đi vòng qua mọi bước), null nếu đã đủ.
 int? nextMissingStep(List<bool> placed, int after) {
   final n = placed.length;
