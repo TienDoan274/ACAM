@@ -19,6 +19,29 @@ List<Corner> orderCorners(List<Corner> corners) {
   return [top[0], top[1], bottom[1], bottom[0]];
 }
 
+/// Hình học của warp chuẩn — như `acam.geometry.canonical_warp_params`.
+class WarpGeometry {
+  /// 4 góc nguồn theo thứ tự sẽ thành TL, TR, BR, BL của ảnh ra (đã tính góc xoay).
+  final List<Corner> src;
+  final int plateW, plateH, outW, outH, padX, padY;
+  const WarpGeometry(this.src, this.plateW, this.plateH, this.outW, this.outH, this.padX, this.padY);
+}
+
+int _rhu(double x) => (x + 0.5).floor(); // làm tròn .5 lên, như acam.geometry.round_half_up
+
+/// Góc plate (thứ tự bất kỳ) -> góc nguồn + kích thước ảnh warp. [rotation]: số lần xoay ảnh ra 90° theo chiều
+/// kim đồng hồ (lấy mod 4), làm bằng cách dịch vòng 4 góc đã sắp như `np.roll(o, k, axis=0)`: k = 1 thì góc
+/// trên-trái của ảnh ra là góc dưới-trái (BL) của plate trên ảnh gốc.
+WarpGeometry warpGeometry(List<Corner> corners, double margin, {int rotation = 0}) {
+  final k = rotation % 4; // Dart: % của số âm vẫn ra không âm
+  final o = orderCorners(corners);
+  final s = [for (var i = 0; i < 4; i++) o[(i - k) % 4]];
+  final plateW = _rhu((_d(s[0], s[1]) + _d(s[3], s[2])) / 2);
+  final plateH = _rhu((_d(s[0], s[3]) + _d(s[1], s[2])) / 2);
+  return WarpGeometry(s, plateW, plateH, _rhu(plateW * (1 + 2 * margin)), _rhu(plateH * (1 + 2 * margin)),
+      _rhu(plateW * margin), _rhu(plateH * margin));
+}
+
 class QuadMetrics {
   final double aspect; // cạnh dài / cạnh ngắn (trung bình 2 cạnh đối)
   final double areaFrac; // diện tích / diện tích ảnh

@@ -38,6 +38,31 @@ void main() {
     });
   }
 
+  for (final c in (d['warp_cases'] as List?) ?? const []) {
+    test('warpGeometry khop Python: rotation ${c['rotation']}', () {
+      final corners = [
+        for (final p in c['corners'] as List) {'x': (p[0] as num).toDouble(), 'y': (p[1] as num).toDouble()}
+      ];
+      final g = warpGeometry(corners, (c['margin'] as num).toDouble(), rotation: c['rotation'] as int);
+      final e = c['expected'] as Map<String, dynamic>;
+      expect([g.plateW, g.plateH, g.outW, g.outH, g.padX, g.padY],
+          [e['plate_w'], e['plate_h'], e['out_w'], e['out_h'], e['pad_x'], e['pad_y']]);
+      expect([for (final p in g.src) [p['x'], p['y']]],
+          [for (final p in e['src'] as List) [(p[0] as num).toDouble(), (p[1] as num).toDouble()]]);
+    });
+  }
+
+  test('Stage1Meta.rotation: thieu = 0, lay mod 4, round-trip', () {
+    final base = {
+      'source': 'auto', 'image_size': [4000, 3000],
+      'corners': [[0, 0], [10, 0], [10, 10], [0, 10]], 'warped_path': 'x.png', 'warped_size': [10, 10],
+    };
+    expect(Stage1Meta.fromJson(base).rotation, 0);
+    expect(Stage1Meta.fromJson({...base, 'rotation': 5}).rotation, 1);
+    final m = Stage1Meta.fromJson({...base, 'rotation': 3});
+    expect(Stage1Meta.fromJson(m.toJson()).rotation, 3);
+  });
+
   test('orderCorners: TL, TR, BR, BL bat ke thu tu vao', () {
     final o = orderCorners([
       {'x': 90.0, 'y': 80.0},

@@ -109,6 +109,20 @@ Future<(Uint8List, Uint8List)> cornersPreviewJpg(img.Image image, List<Map<Strin
   return (jpg, thumb);
 }
 
+/// Thumbnail JPEG (rộng ≤ [thumbW] px, INTER_AREA) của ảnh plate đã warp đang có trong bộ nhớ — cho card Stage 1,
+/// khỏi giải mã lại PNG full-res chỉ để thu nhỏ.
+Future<Uint8List> warpedThumbJpg(img.Image warped, {int thumbW = 900}) async {
+  final rgb = _toMatRgb(warped);
+  final w = math.min(thumbW, rgb.cols);
+  final small = cv.resize(rgb, (w, math.max(1, _rhu(rgb.rows * w / rgb.cols))), interpolation: cv.INTER_AREA);
+  rgb.dispose();
+  final bgr = cv.cvtColor(small, cv.COLOR_RGB2BGR);
+  small.dispose();
+  final (_, jpg) = await cv.imencodeAsync('.jpg', bgr, params: cv.VecI32.fromList([cv.IMWRITE_JPEG_QUALITY, 82]));
+  bgr.dispose();
+  return jpg;
+}
+
 /// Detection result (stage 1 + 2) — used by preview screen before classification.
 class DetectionResult {
   final List<Map<String, double>> corners; // TL,TR,BR,BL (pixel coords)
@@ -579,28 +593,37 @@ class InferenceService {
   }
 
   /// Stage 1: [corners] null -> model dự đoán; có -> góc chỉnh tay. Warp + lưu PNG + kiểm tra chất lượng.
-  Future<Stage1Output> stage1Warp(String imagePath, {List<Map<String, double>>? corners}) async {
+  /// [rotation]: số lần xoay ảnh warp 90° theo chiều kim đồng hồ (như `canonical_warp(..., rotation=)`).
+  /// [autoCorners] đi cùng [corners]: đó là góc model đã lưu, dùng lại không chạy model (vd. khi chỉ xoay) ->
+  /// nguồn vẫn là auto và vẫn tính cảnh báo QC.
+  Future<Stage1Output> stage1Warp(String imagePath,
+      {List<Map<String, double>>? corners, int rotation = 0, bool autoCorners = false}) async {
     final sw = Stopwatch()..start();
     final image = await _decodePhoto(imagePath);
     final tDecode = sw.elapsedMilliseconds;
     final auto = corners == null ? await runStage1(image) : null;
     final tModel = sw.elapsedMilliseconds;
+    final isAuto = corners == null || autoCorners;
     final use = orderCorners(corners ?? auto!);
-    final warped = _warpPlate(image, use);
+    final warped = _warpPlate(image, use, rotation: rotation);
     final tWarp = sw.elapsedMilliseconds;
     final bytes = await _encodePngCv(warped.image);
     final file = await ImageUtils.saveImage(bytes, 'warped_plate_${DateTime.now().millisecondsSinceEpoch}.png');
-    print('[Time] stage1Warp: decode ${tDecode}ms, model ${tModel - tDecode}ms, warp ${tWarp - tModel}ms, '
-        'png ${sw.elapsedMilliseconds - tWarp}ms, total ${sw.elapsedMilliseconds}ms');
+    final thumb = await warpedThumbJpg(warped.image);
+    print('[Time] stage1Warp: decode ${tDecode}ms, ${corners == null ? 'model ${tModel - tDecode}ms, ' : ''}'
+        'warp ${tWarp - tModel}ms (rotation ${rotation % 4}), png+thumb ${sw.elapsedMilliseconds - tWarp}ms, '
+        'total ${sw.elapsedMilliseconds}ms');
     final qc = quadMetrics(use, image.width.toDouble(), image.height.toDouble());
     return Stage1Output(
-      source: corners == null ? Stage1Meta.sourceAuto : Stage1Meta.sourceManual,
+      source: isAuto ? Stage1Meta.sourceAuto : Stage1Meta.sourceManual,
       image: image,
       corners: use,
       warped: warped.image,
       warpedPath: file.path,
       qc: qc,
-      warn: corners == null ? stage1Warnings(qc, _cfg) : const [],
+      warn: isAuto ? stage1Warnings(qc, _cfg) : const [],
+      rotation: rotation % 4,
+      warpedThumbJpg: thumb,
     );
   }
 
@@ -1186,27 +1209,14 @@ class InferenceService {
   /// Warp image so the 4 corners become a rectangular plate with PLATE_MARGIN.
   /// Uses OpenCV FFI for C++ performance (50-100x faster than Dart loop).
   /// Returns warped image + inverse matrix (to map detections back to original).
-  WarpResult _warpPlate(img.Image image, List<Map<String, double>> corners) {
+  WarpResult _warpPlate(img.Image image, List<Map<String, double>> corners, {int rotation = 0}) {
     final sw = Stopwatch()..start();
 
-    // Order corners TL,TR,BR,BL (should already be ordered from Stage 1)
-    final ordered = _orderCorners(corners);
-    final tl = ordered[0], tr = ordered[1], br = ordered[2], bl = ordered[3];
-
-    // Plate dimensions from corner distances
-    final wTop = _dist(tl, tr);
-    final wBot = _dist(bl, br);
-    final hLeft = _dist(tl, bl);
-    final hRight = _dist(tr, br);
-    // Như acam.geometry.canonical_warp_params: làm tròn .5 lên
-    final plateW = _rhu((wTop + wBot) / 2);
-    final plateH = _rhu((hLeft + hRight) / 2);
-
-    final margin = _cfg.plateMargin;
-    final outW = _rhu(plateW * (1 + 2 * margin));
-    final outH = _rhu(plateH * (1 + 2 * margin));
-    final padX = _rhu(plateW * margin);
-    final padY = _rhu(plateH * margin);
+    // Như acam.geometry.canonical_warp_params (plate_geometry.warpGeometry, có fixture so với Python): sắp góc
+    // TL,TR,BR,BL, dịch vòng theo góc xoay, kích thước làm tròn .5 lên
+    final g = warpGeometry(corners, _cfg.plateMargin, rotation: rotation);
+    final tl = g.src[0], tr = g.src[1], br = g.src[2], bl = g.src[3];
+    final plateW = g.plateW, plateH = g.plateH, outW = g.outW, outH = g.outH, padX = g.padX, padY = g.padY;
 
     print('[Warp OpenCV] plateW=$plateW plateH=$plateH outW=$outW outH=$outH');
 
@@ -1436,7 +1446,12 @@ class Stage1Output {
     required this.warpedPath,
     required this.qc,
     required this.warn,
+    this.rotation = 0,
+    this.warpedThumbJpg,
   });
+
+  final int rotation; // số lần xoay ảnh warp 90° theo chiều kim đồng hồ (0..3)
+  final Uint8List? warpedThumbJpg; // thumbnail JPEG ≤ 900 px của ảnh warp (card Stage 1)
 }
 
 /// Stage 2 (luồng v2): box (map x1,y1,x2,y2,conf,interpolated,snapped), lưới + thống kê, cảnh báo.

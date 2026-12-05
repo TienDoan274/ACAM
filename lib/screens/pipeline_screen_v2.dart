@@ -864,7 +864,8 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
             Text(
               !isComplete
                   ? 'Detect corners and warp plate — or draw the corners yourself'
-                  : (manual ? 'Plate warped with your corners (manual)' : 'Plate aligned & warped (auto)'),
+                  : (manual ? 'Plate warped with your corners (manual)' : 'Plate aligned & warped (auto)') +
+                      ((m1?.rotation ?? 0) != 0 ? ' · rotated ${m1!.rotation * 90}°' : ''),
               style: TextStyle(fontSize: 12, color: Colors.grey[600]),
             ),
             if (m1 != null && m1.warn.isNotEmpty)
@@ -878,11 +879,25 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
               extra: [
                 _manualButton(isComplete ? 'Adjust corners' : 'Draw corners', Icons.open_with,
                     () => _openManualCorners(image)),
+                if (isComplete)
+                  _manualButton('Rotate 90°', Icons.rotate_90_degrees_cw, () => _rotatePlate(image)),
                 if (manual) _resetAutoButton(() => _resetToAuto(image, 1)),
               ],
             ),
             if (isComplete)
               _stagePreview(image.stage1OutputPath, 'Stage 1 — Plate corners'),
+            // Ảnh plate sau warp (đúng ảnh Stage 2-3 sẽ dùng): kiểm hướng plate trước khi chạy tiếp
+            if (m1 != null && _thumbReady(m1.warpedPath)) ...[
+              _stagePreview(m1.warpedPath, 'Stage 1 — Warped plate', onZoom: () {
+                if (Scrollable.recommendDeferredLoadingForContext(context)) return;
+                _openWarpedViewer(m1.warpedPath);
+              }),
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text('Warped plate used by Stage 2 and 3. Use "Rotate 90°" if well A1 is not at the top-left.',
+                    style: TextStyle(fontSize: 10, color: Colors.grey[600])),
+              ),
+            ],
           ],
         ),
       ),
@@ -1586,6 +1601,21 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     return false;
   }
 
+  final Set<String> _thumbPending = {};
+
+  /// true khi [path] đã có thumbnail. Chưa có (Stage 1 chạy trước khi app lưu thumbnail ảnh warp) -> tạo 1 lần
+  /// ở isolate rồi vẽ lại; trong lúc đó card chưa hiện ảnh này (không giải mã PNG full-res trên card).
+  bool _thumbReady(String path) {
+    if (_thumbKnown.contains(path)) return true;
+    if (_thumbPending.contains(path)) return false;
+    if (_hasThumb(path)) return true;
+    _thumbPending.add(path);
+    _createThumb(path, width: 900).then((p) {
+      if (p != null && mounted) setState(() {});
+    });
+    return false;
+  }
+
   /// Create a small JPEG thumbnail next to [sourcePath] so lists/cards never
   /// need to decode multi-megabyte originals. Returns the thumb path or null.
   /// Decode/resize/encode run in an isolate (createThumbJob).
@@ -1873,13 +1903,19 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
   /// Failure demotes the stage back to 'pending': a stage left 'running'
   /// renders forever as the reloading icon + "Processing..." even though the
   /// image has no results.
+  ///
+  /// [rotation] null keeps the stored rotation (so Rerun, corner edits and
+  /// "Reset to auto" do not undo it); only the "Rotate 90°" button passes one.
+  /// [reuseCorners] warps again from the stored corners without running the
+  /// model (used when only the rotation changes).
   Future<_S1Run> _executeStage1(PipelineImageEntry image,
-      {List<Map<String, double>>? manualCorners}) async {
+      {List<Map<String, double>>? manualCorners, int? rotation, bool reuseCorners = false}) async {
     await _inference.initialize();
     await _db.resetStagesFrom(image.id!, 2);
     await _markStage(image.id!, 'stage1', 'running');
     try {
-      return await _executeStage1Inner(image, manualCorners: manualCorners);
+      return await _executeStage1Inner(image,
+          manualCorners: manualCorners, rotation: rotation, reuseCorners: reuseCorners);
     } catch (e) {
       await _markStage(image.id!, 'stage1', 'pending');
       rethrow;
@@ -1887,9 +1923,23 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
   }
 
   Future<_S1Run> _executeStage1Inner(PipelineImageEntry image,
-      {List<Map<String, double>>? manualCorners}) async {
+      {List<Map<String, double>>? manualCorners, int? rotation, bool reuseCorners = false}) async {
     final prev = Stage1Meta.parse(image.stage1Meta);
-    final out = await _inference.stage1Warp(image.imagePath, corners: manualCorners);
+    final reuse = reuseCorners && manualCorners == null && prev != null;
+    final out = await _inference.stage1Warp(image.imagePath,
+        corners: reuse ? prev.cornerMaps : manualCorners,
+        rotation: rotation ?? prev?.rotation ?? 0,
+        autoCorners: reuse && !prev.isManual);
+
+    // Thumbnail ảnh plate sau warp (card Stage 1), tạo từ ảnh đang có trong bộ nhớ
+    if (out.warpedThumbJpg != null) {
+      try {
+        await File(_thumbPathOf(out.warpedPath)).writeAsBytes(out.warpedThumbJpg!);
+        _thumbKnown.add(out.warpedPath);
+      } catch (e) {
+        print('[Workspace] warped thumb failed: $e');
+      }
+    }
 
     // Ảnh xem trước 4 góc trên ảnh gốc (OpenCV, thu về cạnh dài ≤ 2048 px) + thumbnail từ cùng ảnh đó,
     // không giải mã lại file.
@@ -1917,6 +1967,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
       warpedSize: [out.warped.width, out.warped.height],
       qc: out.qc.toJson(),
       warn: out.warn,
+      rotation: out.rotation,
     );
     await _db.saveStageResult(image.id!, 1, outputPath: visPath, metaJson: jsonEncode(meta.toJson()));
     if (!thumbDone) await _createThumb(visPath, width: 900);
@@ -2038,6 +2089,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
       await File('$plainPath.wells.json').writeAsString(jsonEncode({
         'source_image': image.imagePath,
         'corners': run.s1.corners,
+        'rotation': run.s1.rotation, // số lần xoay ảnh warp 90° CW (bước 42 warp lại với cùng giá trị)
         'warped_size': [warped.width, warped.height],
         'stage1_source': run.s1.source,
         'stage2_source': run.meta.source,
@@ -2129,6 +2181,48 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
       ),
     );
     return ok == true;
+  }
+
+  /// Ảnh plate sau warp phóng to: bản hiển thị ≤2048 px (PNG full-res có thể vượt giới hạn texture).
+  Future<void> _openWarpedViewer(String warpedPath) async {
+    final ownStatus = !_isProcessing;
+    if (ownStatus) _setProcessing('Opening warped plate...');
+    var path = warpedPath;
+    try {
+      path = (await prepareEditImage(warpedPath))?.path ?? warpedPath;
+    } catch (e) {
+      print('[Workspace] open warped plate failed: $e');
+    }
+    if (ownStatus) _clearProcessing();
+    if (!mounted) return;
+    _openImageViewer(context, path, 'Stage 1 — Warped plate');
+  }
+
+  /// Xoay ảnh plate sau warp thêm 90° theo chiều kim đồng hồ: warp lại từ góc đã lưu (không chạy lại model).
+  /// Stage 2-3 nằm trong toạ độ ảnh warp nên bị xoá, kể cả box Manual wells.
+  Future<void> _rotatePlate(PipelineImageEntry entry) async {
+    if (_isProcessing) return;
+    final image = await _db.getPipelineImageById(entry.id!) ?? entry;
+    if (image.stage1Status != 'completed') {
+      _snack('Run Stage 1 first');
+      return;
+    }
+    if (image.stage2Status == 'completed' || image.stage3Status == 'completed') {
+      final ok = await _confirm('Rotate plate?',
+          'Stage 2 and Stage 3 results of this image will be cleared, including your manual wells.', 'Rotate');
+      if (!ok) return;
+    }
+    final rot = ((Stage1Meta.parse(image.stage1Meta)?.rotation ?? 0) + 1) % 4;
+    _setProcessing('Rotating plate...');
+    try {
+      await _executeStage1(image, rotation: rot, reuseCorners: true);
+      _clearProcessing();
+      await _loadData();
+      _snack('Plate rotated — run Stage 2 next');
+    } catch (e) {
+      _clearProcessing();
+      _snack('Rotate failed: $e');
+    }
   }
 
   /// Stage 1 by hand: drag the 4 plate corners on the original photo, then warp with them.
@@ -2365,8 +2459,10 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     }
 
     if (start <= 2) {
-      // 3 box tay nằm trong toạ độ ảnh warp: chỉ dùng lại khi góc (-> ảnh warp) không đổi
-      final keep = (prev2?.manual != null && (run1 == null || _sameCorners(run1.meta.corners, prev1?.corners)))
+      // Box tay nằm trong toạ độ ảnh warp: chỉ dùng lại khi góc và góc xoay (-> ảnh warp) không đổi
+      final keep = (prev2?.manual != null &&
+              (run1 == null ||
+                  (_sameCorners(run1.meta.corners, prev1?.corners) && run1.meta.rotation == (prev1?.rotation ?? 0))))
           ? prev2!.manual
           : null;
       _setProcessing('$name · Stage 2 · ${keep != null ? 'building your well grid' : 'detecting wells'}...');

@@ -25,6 +25,7 @@ class Stage1Meta {
   final List<int> warpedSize; // [w, h]
   final Map<String, dynamic> qc; // quadMetrics(corners)
   final List<String> warn; // mã cảnh báo (chỉ tính cho auto)
+  final int rotation; // số lần xoay ảnh warp 90° theo chiều kim đồng hồ (0..3) — nút "Rotate 90°"
 
   Stage1Meta({
     required this.source,
@@ -35,7 +36,8 @@ class Stage1Meta {
     required this.warpedSize,
     this.qc = const {},
     this.warn = const [],
-  });
+    int rotation = 0,
+  }) : rotation = rotation % 4;
 
   bool get isManual => source == sourceManual;
   List<Map<String, double>> get cornerMaps => [for (final c in corners) {'x': c[0], 'y': c[1]}];
@@ -50,6 +52,7 @@ class Stage1Meta {
         'warped_size': warpedSize,
         'qc': qc,
         'warn': warn,
+        'rotation': rotation,
       };
 
   factory Stage1Meta.fromJson(Map<String, dynamic> j) => Stage1Meta(
@@ -61,6 +64,7 @@ class Stage1Meta {
         warpedSize: [for (final x in j['warped_size'] as List) (x as num).toInt()],
         qc: (j['qc'] as Map?)?.cast<String, dynamic>() ?? const {},
         warn: _strs(j['warn']),
+        rotation: (j['rotation'] as num?)?.toInt() ?? 0, // hàng trước khi có nút xoay: 0
       );
 
   /// Chỉ giải mã (không đụng file) — dùng khi build UI.
