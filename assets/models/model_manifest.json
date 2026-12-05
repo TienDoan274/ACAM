@@ -19,8 +19,9 @@
  },
  "stage3_classifier.onnx": {
   "family": "cnn",
-  "max_abs_diff": 3.0994415283203125e-06,
-  "size_mb": 0.24,
-  "md5": "94e105b82552a6bad6c09b1f6b88a002"
+  "max_abs_diff": 9.5367431640625e-07,
+  "size_mb": 0.26,
+  "tta_rot4": true,
+  "md5": "cba88234a79db9337df831f642869bc3"
  }
 }

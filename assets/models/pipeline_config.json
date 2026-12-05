@@ -75,7 +75,7 @@
       0.8,
       1.25
     ],
-    "anchors": "① đầu-trái, ② đầu-phải cùng hàng, ③ cuối-trái cùng cột; n12/n13 = số well ①→② / ①→③",
+    "anchors": "① đầu-trái, ② đầu-phải cùng hàng, ③ cuối-trái cùng cột, ④ (tuỳ chọn) góc đối diện ①; n12/n13 = số well ①→② / ①→③; 3 box -> affine, 4 box -> homography",
     "hybrid": "lưới 16x24 (hướng nào cũng được) + refine -> H0 = anchor_homography rồi complete_grid với YOLO"
   },
   "classes": [
@@ -161,6 +161,7 @@
       0.5,
       1.0
     ],
-    "cv_macro_f1": 0.8919
+    "cv_macro_f1": 0.8919,
+    "tta_rot4": true
   }
 }
