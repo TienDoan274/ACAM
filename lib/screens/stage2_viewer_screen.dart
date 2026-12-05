@@ -1,5 +1,9 @@
-/// Xem kết quả Stage 2 phóng to: plate đã warp + các box cuối cùng của lưới, vẽ vector (nét giữ nguyên độ dày
-/// khi zoom), tất cả cùng 1 màu.
+/// Xem kết quả Stage 2 phóng to: plate đã warp + box vẽ vector (nét giữ nguyên độ dày khi zoom). Ba chế độ
+/// ([Stage2View]):
+/// - Grid: các box cuối cùng của lưới, cùng 1 màu.
+/// - Detector: mọi box thô của YOLO, trước khi ghép lưới, cùng 1 màu.
+/// - Compare: box cuối tô theo nguồn (màu của card: giữ box YOLO / kéo về lưới / nội suy) + box thô bị bỏ màu đỏ.
+/// Hai chế độ sau cần box thô lưu kèm kết quả ([Stage2Raw]); không có (kết quả cũ, hình học thuần) thì bị khoá.
 ///
 /// Panel: chọn màu trên bảng màu (sắc độ × độ sáng) + độ dày nét bằng thanh kéo; lưu [Stage2Style].
 /// Ảnh preview trong card không đổi (vẫn tô theo nguồn box, khớp chú thích số lượng).
@@ -10,12 +14,16 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../models/stage_meta.dart' show Stage2Raw;
 import '../utils/stage2_style.dart';
 import '../widgets/plate_edit_canvas.dart' show EditImage;
+
+enum Stage2View { grid, detector, compare }
 
 class Stage2ViewerScreen extends StatefulWidget {
   final EditImage image; // plate đã warp
   final List<Map<String, dynamic>> boxes; // box cuối cùng, px ảnh warp gốc
+  final Stage2Raw? raw; // box thô của detector; null -> chỉ có chế độ Grid
   final String title;
   final String? summary;
 
@@ -23,6 +31,7 @@ class Stage2ViewerScreen extends StatefulWidget {
     super.key,
     required this.image,
     required this.boxes,
+    this.raw,
     required this.title,
     this.summary,
   });
@@ -35,6 +44,43 @@ class _Stage2ViewerScreenState extends State<Stage2ViewerScreen> {
   final _tc = TransformationController();
   Stage2Style _style = Stage2Style.standard;
   bool _panel = true;
+  Stage2View _view = Stage2View.grid;
+
+  static const _droppedColor = 0xFFE53935; // box thô không ô nào dùng (chế độ Compare)
+  static const _compareKinds = ['detected', 'moved', 'filled'];
+
+  static List<double> _xyxy(Map<String, dynamic> b) =>
+      [for (final k in const ['x1', 'y1', 'x2', 'y2']) (b[k] as num).toDouble()];
+
+  /// Box cuối theo nguồn (chế độ Compare).
+  late final Map<String, List<List<double>>> _byKind = {
+    for (final k in _compareKinds)
+      k: [
+        for (final b in widget.boxes)
+          if (Stage2Style.kindOf(b) == k) _xyxy(b)
+      ],
+  };
+
+  late final List<List<double>> _dropped = [
+    if (widget.raw != null)
+      for (final i in widget.raw!.dropped) widget.raw!.boxes[i]
+  ];
+
+  /// Các lớp box sẽ vẽ: (box [x1, y1, x2, y2, ...], màu ARGB).
+  List<(List<List<double>>, int)> get _layers {
+    final raw = widget.raw;
+    switch (raw == null ? Stage2View.grid : _view) {
+      case Stage2View.grid:
+        return [([for (final b in widget.boxes) _xyxy(b)], _style.boxColor)];
+      case Stage2View.detector:
+        return [(raw!.boxes, _style.boxColor)];
+      case Stage2View.compare:
+        return [
+          for (final k in _compareKinds) (_byKind[k]!, Stage2Style.kindColor(k)),
+          (_dropped, _droppedColor),
+        ];
+    }
+  }
 
   @override
   void initState() {
@@ -59,6 +105,8 @@ class _Stage2ViewerScreenState extends State<Stage2ViewerScreen> {
   Widget build(BuildContext context) {
     final im = widget.image;
     final insets = MediaQuery.of(context).systemGestureInsets;
+    final hasRaw = widget.raw != null;
+    final view = hasRaw ? _view : Stage2View.grid;
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -86,7 +134,7 @@ class _Stage2ViewerScreenState extends State<Stage2ViewerScreen> {
                 aspectRatio: im.dispW / im.dispH,
                 child: Stack(fit: StackFit.expand, children: [
                   Image.file(File(im.path), fit: BoxFit.fill, filterQuality: FilterQuality.medium),
-                  CustomPaint(painter: _BoxesPainter(widget.boxes, _style, _tc, im.srcW, im.srcH)),
+                  CustomPaint(painter: _BoxesPainter(_layers, _style.lineWidth, _tc, im.srcW, im.srcH)),
                 ]),
               ),
             ),
@@ -101,24 +149,63 @@ class _Stage2ViewerScreenState extends State<Stage2ViewerScreen> {
               child: ListView(
                 padding: EdgeInsets.fromLTRB(10, 10, 10 + insets.right, 10),
                 children: [
-                  Text('${widget.boxes.length} wells',
+                  SegmentedButton<Stage2View>(
+                    showSelectedIcon: false,
+                    style: const ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      padding: WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 4)),
+                      textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 11)),
+                    ),
+                    segments: [
+                      const ButtonSegment(value: Stage2View.grid, label: Text('Grid')),
+                      ButtonSegment(value: Stage2View.detector, label: const Text('Detector'), enabled: hasRaw),
+                      ButtonSegment(value: Stage2View.compare, label: const Text('Compare'), enabled: hasRaw),
+                    ],
+                    selected: {view},
+                    onSelectionChanged: (s) => setState(() => _view = s.first),
+                  ),
+                  if (!hasRaw)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text('Rerun Stage 2 to see detector boxes',
+                          style: TextStyle(fontSize: 11, color: Colors.grey[600])),
+                    ),
+                  const SizedBox(height: 10),
+                  Text(
+                      view == Stage2View.detector
+                          ? '${widget.raw!.boxes.length} detector boxes'
+                          : '${widget.boxes.length} wells',
                       style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
-                  if (widget.summary != null)
+                  if (view == Stage2View.detector)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text('What the model found, before the grid is fitted',
+                          style: TextStyle(fontSize: 11, color: Colors.grey[700])),
+                    )
+                  else if (widget.summary != null)
                     Padding(
                       padding: const EdgeInsets.only(top: 2),
                       child: Text(widget.summary!, style: TextStyle(fontSize: 11, color: Colors.grey[700])),
                     ),
                   const SizedBox(height: 10),
-                  Row(children: [
-                    const Expanded(child: Text('Box color', style: TextStyle(fontSize: 12))),
-                    _StylePreview(_style),
-                  ]),
-                  const SizedBox(height: 6),
-                  _PaletteBoard(
-                    argb: _style.boxColor,
-                    onChanged: (c) => _update(_style.withColor(c), save: false),
-                    onChangeEnd: () => _style.save(),
-                  ),
+                  if (view == Stage2View.compare) ...[
+                    _legend(Stage2Style.kindColor('detected'), '${_byKind['detected']!.length} detected'),
+                    _legend(Stage2Style.kindColor('moved'), '${_byKind['moved']!.length} moved onto grid'),
+                    _legend(Stage2Style.kindColor('filled'), '${_byKind['filled']!.length} filled from grid'),
+                    _legend(_droppedColor, '${_dropped.length} detector boxes ignored'),
+                  ] else ...[
+                    Row(children: [
+                      const Expanded(child: Text('Box color', style: TextStyle(fontSize: 12))),
+                      _StylePreview(_style),
+                    ]),
+                    const SizedBox(height: 6),
+                    _PaletteBoard(
+                      argb: _style.boxColor,
+                      onChanged: (c) => _update(_style.withColor(c), save: false),
+                      onChangeEnd: () => _style.save(),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Row(children: [
                     const Expanded(child: Text('Line width', style: TextStyle(fontSize: 12))),
@@ -148,8 +235,11 @@ class _Stage2ViewerScreenState extends State<Stage2ViewerScreen> {
                     ),
                   ),
                   Text(
-                    'Tap or drag on the palette to pick a colour. The line width stays the same on screen '
-                    'at any zoom. Pinch to zoom.',
+                    view == Stage2View.compare
+                        ? 'Colours show where each box comes from. The line width stays the same on screen '
+                            'at any zoom. Pinch to zoom.'
+                        : 'Tap or drag on the palette to pick a colour. The line width stays the same on screen '
+                            'at any zoom. Pinch to zoom.',
                     style: TextStyle(fontSize: 11, color: Colors.grey[600]),
                   ),
                 ],
@@ -160,6 +250,20 @@ class _Stage2ViewerScreenState extends State<Stage2ViewerScreen> {
     );
   }
 }
+
+/// 1 dòng chú giải chế độ Compare: ô viền màu + số lượng.
+Widget _legend(int argb, String text) => Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(children: [
+        Container(
+          width: 14,
+          height: 14,
+          decoration: BoxDecoration(border: Border.all(color: Color(argb), width: 2.5)),
+        ),
+        const SizedBox(width: 8),
+        Expanded(child: Text(text, style: const TextStyle(fontSize: 12))),
+      ]),
+    );
 
 /// Mẫu nét hiện tại: ô vuông viền màu + độ dày đang chọn, trên nền xám như plate.
 class _StylePreview extends StatelessWidget {
@@ -264,25 +368,25 @@ class _PalettePainter extends CustomPainter {
 }
 
 class _BoxesPainter extends CustomPainter {
-  final List<Map<String, dynamic>> boxes;
-  final Stage2Style style;
+  final List<(List<List<double>>, int)> layers; // (box [x1, y1, x2, y2, ...] px ảnh warp gốc, màu ARGB)
+  final double lineWidth;
   final TransformationController tc;
   final int srcW, srcH;
 
-  _BoxesPainter(this.boxes, this.style, this.tc, this.srcW, this.srcH) : super(repaint: tc);
+  _BoxesPainter(this.layers, this.lineWidth, this.tc, this.srcW, this.srcH) : super(repaint: tc);
 
   @override
   void paint(Canvas canvas, Size size) {
     final sx = size.width / srcW, sy = size.height / srcH;
     // Nét tính theo px màn hình: chia cho mức zoom để không dày lên khi phóng to
     final paint = Paint()
-      ..color = Color(style.boxColor)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = style.lineWidth / tc.value.getMaxScaleOnAxis();
-    for (final b in boxes) {
-      canvas.drawRect(
-          Rect.fromLTRB((b['x1'] as num) * sx, (b['y1'] as num) * sy, (b['x2'] as num) * sx, (b['y2'] as num) * sy),
-          paint);
+      ..strokeWidth = lineWidth / tc.value.getMaxScaleOnAxis();
+    for (final (boxes, argb) in layers) {
+      paint.color = Color(argb);
+      for (final b in boxes) {
+        canvas.drawRect(Rect.fromLTRB(b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy), paint);
+      }
     }
   }
 

@@ -629,24 +629,29 @@ class InferenceService {
     }
 
     // Như OnnxPipeline.stage2_grid: lưới phải nội suy quá nhiều (ảnh tối / tương phản thấp) -> chạy lại YOLO trên
-    // ảnh kéo giãn tương phản, giữ kết quả khớp nhiều ô hơn.
-    Future<GridResult> withRetry(GridResult Function(List<Det>) fn) async {
-      final g = grid(fn, await yolo());
-      if (g.nInterpolated <= _cfg.stage2RetryInterpFrac * g.boxes.length) return g;
-      final g2 = grid(fn, await yolo(stretch: true));
+    // ảnh kéo giãn tương phản, giữ kết quả khớp nhiều ô hơn. Trả kèm đúng lượt box thô mà lưới được chọn đã dùng
+    // (GridResult.detIndex trỏ vào danh sách đó).
+    Future<(GridResult, List<Det>)> withRetry(GridResult Function(List<Det>) fn) async {
+      final d1 = await yolo();
+      final g = grid(fn, d1);
+      if (g.nInterpolated <= _cfg.stage2RetryInterpFrac * g.boxes.length) return (g, d1);
+      final d2 = await yolo(stretch: true);
+      final g2 = grid(fn, d2);
       final n1 = g.detected.where((d) => d).length, n2 = g2.detected.where((d) => d).length;
       print('[Stage2] ${g.nInterpolated} noi suy -> chay lai YOLO tren anh keo gian tuong phan: $n1 -> $n2 o khop');
-      if (n2 <= n1) return g;
+      if (n2 <= n1) return (g, d1);
       stretched = true;
-      return g2;
+      return (g2, d2);
     }
+
+    var rawDets = const <Det>[];
 
     if (manual == null) {
       if (!await ensureStage2Loaded()) throw Exception('Stage 2 YOLO model unavailable');
-      r = await withRetry((d) => _grid.complete(d, w, h));
+      (r, rawDets) = await withRetry((d) => _grid.complete(d, w, h));
       source = Stage2Meta.sourceAuto;
     } else if (manual.refine && _grid.isHybridCounts(manual.n12, manual.n13) && await ensureStage2Loaded()) {
-      r = await withRetry((d) => _grid.fromAnchorsRefined(d, w, h, manual.anchors, manual.n12, manual.n13));
+      (r, rawDets) = await withRetry((d) => _grid.fromAnchorsRefined(d, w, h, manual.anchors, manual.n12, manual.n13));
       source = Stage2Meta.sourceHybrid;
     } else {
       r = _grid.fromAnchors(manual.anchors, manual.n12, manual.n13);
@@ -661,7 +666,8 @@ class InferenceService {
     print('[Stage2] $source: ${r.rows}x${r.cols}, ${r.nDet} det, ${r.nInterpolated} noi suy, '
         '${r.nSnapped} snap, shift=${r.shift}, warn=$warn');
     print('[Time] stage2Detect: yolo ${yoloMs}ms ($passes lan), grid ${gridMs}ms, total ${sw.elapsedMilliseconds}ms');
-    return Stage2Output(source: source, boxes: _boxesFromGrid(r), grid: r, warn: warn, stretched: stretched);
+    return Stage2Output(
+        source: source, boxes: _boxesFromGrid(r), grid: r, warn: warn, stretched: stretched, rawDets: rawDets);
   }
 
   /// Detection YOLO thô (chưa ghép lưới) trên ảnh [imagePath], toạ độ nhân (scaleX, scaleY). Màn hình
@@ -1440,8 +1446,14 @@ class Stage2Output {
   final GridResult grid;
   final List<String> warn;
   final bool stretched; // YOLO chạy lại trên ảnh kéo giãn tương phản (ảnh tối)
+  final List<Det> rawDets; // box thô của lượt YOLO mà lưới đã dùng (grid.detIndex trỏ vào đây); [] với hình học thuần
   Stage2Output(
-      {required this.source, required this.boxes, required this.grid, required this.warn, this.stretched = false});
+      {required this.source,
+      required this.boxes,
+      required this.grid,
+      required this.warn,
+      this.stretched = false,
+      this.rawDets = const []});
 
   Map<String, dynamic> get stats => {
         'n_det': grid.nDet,

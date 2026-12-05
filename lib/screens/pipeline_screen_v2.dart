@@ -1020,7 +1020,8 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
         : 'model detected $nDet wells · ${m2.nWells} wells in grid';
   }
 
-  /// Stage 2 phóng to: box cuối cùng vẽ vector trên plate, đổi được màu / độ dày (không đụng ảnh preview).
+  /// Stage 2 phóng to: box cuối cùng (và box thô của detector nếu có) vẽ vector trên plate, đổi được màu / độ dày
+  /// (không đụng ảnh preview).
   Future<void> _openStage2Viewer(PipelineImageEntry entry) async {
     final image = await _db.getPipelineImageById(entry.id!) ?? entry;
     final m1 = Stage1Meta.tryParse(image.stage1Meta);
@@ -1037,9 +1038,11 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     if (ownStatus) _setProcessing('Opening Stage 2 view...');
     EditImage? edit;
     var boxes = <Map<String, dynamic>>[];
+    Stage2Raw? raw;
     try {
       edit = await prepareEditImage(m1.warpedPath);
       boxes = await m2.readBoxes();
+      raw = await m2.readRaw();
     } catch (e) {
       print('[Workspace] open stage 2 view failed: $e');
       edit = null;
@@ -1057,6 +1060,7 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
         builder: (_) => Stage2ViewerScreen(
           image: view,
           boxes: boxes,
+          raw: raw,
           title: 'Stage 2 — ${image.imagePath.split(RegExp(r'[\\/]')).last}',
           summary: _stage2Summary(m2),
         ),
@@ -1950,7 +1954,10 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
     final ts = DateTime.now().millisecondsSinceEpoch;
     final dir = await getApplicationDocumentsDirectory();
     final resultPath = '${dir.path}/stage2_wells_$ts.json';
-    await Stage2Meta.writeBoxes(resultPath, out.boxes, out.grid.rows, out.grid.cols, run1.meta.warpedSize);
+    // Box thô của detector đi kèm (file v2) để màn phóng to xem được kết quả trước khi ghép lưới
+    await Stage2Meta.writeBoxes(resultPath, out.boxes, out.grid.rows, out.grid.cols, run1.meta.warpedSize,
+        raw: out.rawDets.isEmpty ? null : [for (final d in out.rawDets) [d.x1, d.y1, d.x2, d.y2, d.conf]],
+        detIndex: out.grid.detIndex);
 
     final vizPath = await _renderAndSaveViz(
         run1.warped,

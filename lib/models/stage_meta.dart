@@ -1,7 +1,7 @@
 /// Kết quả từng stage lưu trong DB (cột stage1_meta / stage2_meta, JSON) — v7.
 ///
 /// Nhờ đó Stage 2 dùng lại góc + ảnh warp của Stage 1, Stage 3 dùng lại box của Stage 2 (không chạy
-/// lại model), và kết quả chỉnh tay (góc / 3 box ①②③) được giữ qua các lần chạy lại.
+/// lại model), và kết quả chỉnh tay (góc / box ①②③④) được giữ qua các lần chạy lại.
 /// Box Stage 2 nằm ở file JSON riêng (resultPath), không nhét vào DB: _loadData đọc mọi hàng.
 library stage_meta;
 
@@ -80,8 +80,9 @@ class Stage1Meta {
   }
 }
 
-/// Input chế độ tay Stage 2: 3 box ① đầu-trái, ② đầu-phải cùng hàng, ③ cuối-trái cùng cột (px ảnh warp)
-/// + số well ①→② (n12) và ①→③ (n13), kể cả 2 đầu. refine: tinh chỉnh bằng YOLO (chỉ lưới 16x24).
+/// Input chế độ tay Stage 2: box ① đầu-trái, ② đầu-phải cùng hàng, ③ cuối-trái cùng cột, và (từ bản 4 box)
+/// ④ góc đối diện ① (px ảnh warp) + số well ①→② (n12) và ①→③ (n13), kể cả 2 đầu. Input cũ chỉ có 3 box.
+/// refine: tinh chỉnh bằng YOLO (chỉ lưới 16x24).
 class ManualWells {
   final List<List<double>> anchors;
   final int n12, n13;
@@ -92,6 +93,22 @@ class ManualWells {
 
   factory ManualWells.fromJson(Map<String, dynamic> j) =>
       ManualWells(_pts(j['anchors']), (j['n12'] as num).toInt(), (j['n13'] as num).toInt(), j['refine'] as bool? ?? true);
+}
+
+/// Box thô của detector (trước khi ghép lưới) lưu kèm file box v2 — cho chế độ xem Detector / Compare.
+class Stage2Raw {
+  final List<List<double>> boxes; // [x1, y1, x2, y2, conf] (px ảnh warp)
+  final List<int> detIndex; // theo ô cuối: chỉ số box thô ô đó dùng, -1 = nội suy
+  const Stage2Raw(this.boxes, this.detIndex);
+
+  /// Chỉ số box thô không ô nào dùng (tăng dần).
+  List<int> get dropped {
+    final used = detIndex.toSet();
+    return [
+      for (var i = 0; i < boxes.length; i++)
+        if (!used.contains(i)) i
+    ];
+  }
 }
 
 class Stage2Meta {
@@ -154,9 +171,11 @@ class Stage2Meta {
   }
 
   /// Ghi / đọc file box: danh sách map x1,y1,x2,y2,conf,interpolated,snapped (như InferenceService).
-  static Future<void> writeBoxes(String path, List<Map<String, dynamic>> boxes, int rows, int cols, List<int> warpedSize) =>
+  /// Có [raw] (box thô của detector) thì ghi bản v2 kèm `raw` + `det_index`; không thì ghi như bản v1.
+  static Future<void> writeBoxes(String path, List<Map<String, dynamic>> boxes, int rows, int cols, List<int> warpedSize,
+          {List<List<double>>? raw, List<int>? detIndex}) =>
       File(path).writeAsString(jsonEncode({
-        'v': 1,
+        'v': raw == null ? 1 : 2,
         'warped_size': warpedSize,
         'rows': rows,
         'cols': cols,
@@ -164,7 +183,20 @@ class Stage2Meta {
         'conf': [for (final b in boxes) b['conf']],
         'interpolated': [for (final b in boxes) b['interpolated'] == true],
         'snapped': [for (final b in boxes) b['snapped'] == true],
+        if (raw != null) 'raw': raw,
+        if (raw != null) 'det_index': detIndex ?? List.filled(boxes.length, -1),
       }));
+
+  /// Box thô của detector; null khi file không có (kết quả từ trước bản v2, hoặc hình học thuần) hay hỏng.
+  Future<Stage2Raw?> readRaw() async {
+    try {
+      final j = jsonDecode(await File(resultPath).readAsString()) as Map<String, dynamic>;
+      if (j['raw'] == null) return null;
+      return Stage2Raw(_pts(j['raw']), [for (final x in (j['det_index'] as List?) ?? const []) (x as num).toInt()]);
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<List<Map<String, dynamic>>> readBoxes() async {
     final j = jsonDecode(await File(resultPath).readAsString()) as Map<String, dynamic>;
