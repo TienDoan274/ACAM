@@ -42,7 +42,8 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   /// Mở màn hình; trả hàm đọc kết quả "Use this grid" (null khi chưa có).
-  Future<ManualWells? Function()> open(WidgetTester tester, {ManualWells? initial, Size size = const Size(1200, 1500)}) async {
+  Future<ManualWells? Function()> open(WidgetTester tester,
+      {ManualWells? initial, Size size = const Size(1200, 1500), bool startAtFirstStep = false}) async {
     ManualWells? result;
     // Màn hình cao: mọi nút của panel (ListView) đều được dựng, không phải cuộn mới thấy
     tester.view.physicalSize = size;
@@ -52,7 +53,10 @@ void main() {
       home: Builder(
         builder: (c) => TextButton(
           onPressed: () async => result = await Navigator.push<ManualWells>(
-              c, MaterialPageRoute(builder: (_) => ManualWellsScreen(image: image, grid: grid, initial: initial))),
+              c,
+              MaterialPageRoute(
+                  builder: (_) =>
+                      ManualWellsScreen(image: image, grid: grid, initial: initial, startAtFirstStep: startAtFirstStep))),
           child: const Text('open'),
         ),
       ),
@@ -218,5 +222,56 @@ void main() {
     await press(tester, 'Check grid & confirm');
     await press(tester, 'Use this grid');
     expect(jsonEncode(result()!.toJson()), jsonEncode(old.toJson()));
+  });
+
+  const prefilled = ManualWells([
+    [300.0, 300.0, 380.0, 380.0],
+    [2600.0, 310.0, 2680.0, 390.0],
+    [310.0, 1600.0, 390.0, 1680.0],
+    [2610.0, 1610.0, 2690.0, 1690.0],
+  ], 24, 16, true);
+
+  testWidgets('box tu luoi tu dong: mo o buoc 1, Confirm qua tung goc roi gui dung 4 box do', (tester) async {
+    final result = await open(tester, initial: prefilled, startAtFirstStep: true);
+    expect(find.textContaining('Tap the first well'), findsOneWidget);
+    expect(find.text('Use this grid'), findsNothing);
+    for (final label in ['Confirm', 'Confirm', 'Confirm', 'Confirm & check grid']) {
+      await press(tester, label);
+    }
+    await press(tester, 'Use this grid');
+    expect(jsonEncode(result()!.toJson()), jsonEncode(prefilled.toJson()));
+  });
+
+  testWidgets('lan chinh tay truoc du 4 box: van mo thang buoc xem luoi', (tester) async {
+    await open(tester, initial: prefilled);
+    expect(find.text('Use this grid'), findsOneWidget);
+  });
+
+  // Điện thoại nằm ngang 2400x1080 px, dpr 2.75 -> ~873x393 dp: panel cao hơn màn hình
+  const phoneLandscape = Size(873, 393);
+
+  bool onScreen(WidgetTester tester, Finder f) {
+    final r = tester.getRect(f);
+    return r.top >= 0 && r.bottom <= phoneLandscape.height && r.left >= 0 && r.right <= phoneLandscape.width;
+  }
+
+  testWidgets('dien thoai nam ngang: Confirm va Use this grid luon trong man hinh, khong phai cuon', (tester) async {
+    final result = await open(tester, size: phoneLandscape);
+    for (final label in ['Confirm', 'Confirm', 'Confirm', 'Confirm & check grid']) {
+      if (label == 'Confirm & check grid') {
+        expect(onScreen(tester, find.text(label)), isTrue, reason: label);
+        await tester.tap(find.text(label));
+      } else {
+        await tapWell(tester);
+        expect(onScreen(tester, find.text(label)), isTrue, reason: label);
+        await tester.tap(find.text(label)); // không ensureVisible: nút phải thấy được ngay
+      }
+      await tester.pumpAndSettle();
+    }
+    expect(onScreen(tester, find.text('Use this grid')), isTrue);
+    expect(onScreen(tester, find.text('Start over')), isTrue);
+    await tester.tap(find.text('Use this grid'));
+    await tester.pumpAndSettle();
+    expect(result()!.anchors.length, 4);
   });
 }

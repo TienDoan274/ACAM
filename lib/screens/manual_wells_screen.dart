@@ -5,8 +5,11 @@
 /// detection YOLO gần nhất (chấm xanh = well model tìm được) hoặc box cỡ mặc định. Đặt xong thì Ở LẠI bước đó
 /// để xem / chỉnh box; bấm "Confirm" mới sang bước sau.
 /// Bước ④: app đặt sẵn box dự đoán (② + ③ − ①, nét đứt, không hút vào YOLO); user sửa nếu lệch rồi Confirm.
-/// Bước cuối: xem trước lưới trên cả plate + số well mỗi chiều + xác nhận. Đã có đủ 4 box (từ kết quả tự
-/// động hoặc lần chỉnh trước) -> mở thẳng bước cuối; kết quả cũ chỉ có 3 box -> mở ở bước ④.
+/// Bước cuối: xem trước lưới trên cả plate + số well mỗi chiều + xác nhận. Box điền sẵn từ lưới tự động
+/// ([ManualWellsScreen.startAtFirstStep]) -> vẫn mở ở bước ①, user xem từng góc rồi Confirm; lần chỉnh tay
+/// trước đủ 4 box -> mở thẳng bước cuối; kết quả cũ chỉ có 3 box -> mở ở bước ④.
+/// Nút của bước (Back / Confirm, hoặc Use this grid / Start over) nằm ở thanh cố định dưới panel: luôn thấy,
+/// không phải cuộn (panel cao hơn màn hình điện thoại nằm ngang).
 ///
 /// Trả về [ManualWells] 4 box (px ảnh warp): lưới là homography qua 4 tâm box. Lưới 16x24 + "Refine with
 /// detector": InferenceService dùng làm lưới ban đầu rồi khớp với YOLO (chính xác ~1 px); kích thước khác:
@@ -35,7 +38,12 @@ class ManualWellsScreen extends StatefulWidget {
   /// YOLO thô trên plate (px ảnh warp gốc): chấm "well model tìm được" + chạm hút box vào đó. null = không có.
   final Future<List<Det>> Function()? detectWells;
 
-  const ManualWellsScreen({super.key, required this.image, required this.grid, this.initial, this.detectWells});
+  /// [initial] là 4 well góc lấy từ lưới tự động (chưa ai kiểm): mở ở bước ① để user đi qua từng góc,
+  /// thay vì mở thẳng bước xem lưới như khi mở lại lần chỉnh tay trước.
+  final bool startAtFirstStep;
+
+  const ManualWellsScreen(
+      {super.key, required this.image, required this.grid, this.initial, this.detectWells, this.startAtFirstStep = false});
 
   @override
   State<ManualWellsScreen> createState() => _ManualWellsScreenState();
@@ -129,8 +137,11 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
       pick((p) => p.dx + p.dy)
     ];
     _syncFourth();
-    // Thiếu ①②③ -> bước thiếu đầu tiên; đủ nhưng ④ còn là box dự đoán (kết quả cũ 3 box) -> bước ④; đủ cả 4 -> xem lưới
-    _step = nextMissingStep([for (var k = 0; k < 3; k++) _boxes[k] != null], 2) ?? (_fourthTouched ? _review : 3);
+    // Box từ lưới tự động -> bước ①. Còn lại: thiếu ①②③ -> bước thiếu đầu tiên; đủ nhưng ④ còn là box dự đoán
+    // (kết quả cũ 3 box) -> bước ④; đủ cả 4 -> xem lưới
+    _step = widget.startAtFirstStep
+        ? 0
+        : nextMissingStep([for (var k = 0; k < 3; k++) _boxes[k] != null], 2) ?? (_fourthTouched ? _review : 3);
 
     SharedPreferences.getInstance().then((p) {
       if (!mounted) return;
@@ -609,21 +620,41 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
           _hint('Your tap places a box on that well.'),
         if (_boxes[k] != null) _hint('Wrong well? Just tap the right one. Drag the box to move it, its corners to resize.'),
         if (_boxes[k] != null) _hint('Happy with the box? Press Confirm to go on.'),
-        const SizedBox(height: 6),
-        // Wrap, không phải Row: "Back" + "Confirm & check grid" rộng hơn panel 240 px -> tự xuống dòng thay vì tràn
-        Wrap(alignment: k > 0 ? WrapAlignment.spaceBetween : WrapAlignment.end, runSpacing: 4, children: [
-          if (k > 0) TextButton(onPressed: () => _goTo(k - 1), child: const Text('Back')),
-          FilledButton.tonal(
-            onPressed: _boxes[k] != null
-                ? () {
-                    if (k == 3) _fourthTouched = true;
-                    _goTo(k + 1);
-                  }
-                : null,
-            child: Text(k < 3 ? 'Confirm' : 'Confirm & check grid'),
-          ),
-        ]),
       ];
+
+  /// Thanh nút cố định dưới panel (ngoài ListView): luôn nằm trong màn hình.
+  Widget _actionBar() {
+    if (_step == _review) {
+      final (errors, _) = _check();
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        FilledButton.icon(
+          onPressed: errors.isEmpty ? _confirm : null,
+          icon: const Icon(Icons.check, size: 18),
+          label: const Text('Use this grid'),
+        ),
+        const SizedBox(height: 4),
+        OutlinedButton.icon(
+          onPressed: _startOver,
+          icon: const Icon(Icons.restart_alt, size: 18),
+          label: const Text('Start over'),
+        ),
+      ]);
+    }
+    final k = _step;
+    // Wrap, không phải Row: "Back" + "Confirm & check grid" rộng hơn panel 240 px -> tự xuống dòng thay vì tràn
+    return Wrap(alignment: k > 0 ? WrapAlignment.spaceBetween : WrapAlignment.end, runSpacing: 4, children: [
+      if (k > 0) TextButton(onPressed: () => _goTo(k - 1), child: const Text('Back')),
+      FilledButton.tonal(
+        onPressed: _boxes[k] != null
+            ? () {
+                if (k == 3) _fourthTouched = true;
+                _goTo(k + 1);
+              }
+            : null,
+        child: Text(k < 3 ? 'Confirm' : 'Confirm & check grid'),
+      ),
+    ]);
+  }
 
   List<Widget> _reviewBody() {
     final (errors, warns) = _check();
@@ -658,18 +689,6 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
       for (final e in errors) _note(Icons.error_outline, Colors.red, e),
       for (final w in warns) _note(Icons.warning_amber, Colors.orange, w),
       if (errors.isEmpty && warns.isEmpty) _note(Icons.check_circle_outline, Colors.green, 'Grid preview looks consistent'),
-      const SizedBox(height: 4),
-      FilledButton.icon(
-        onPressed: errors.isEmpty ? _confirm : null,
-        icon: const Icon(Icons.check, size: 18),
-        label: const Text('Use this grid'),
-      ),
-      const SizedBox(height: 4),
-      OutlinedButton.icon(
-        onPressed: _startOver,
-        icon: const Icon(Icons.restart_alt, size: 18),
-        label: const Text('Start over'),
-      ),
     ];
   }
 
@@ -709,7 +728,8 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
             width: 260,
             child: Padding(
               padding: EdgeInsets.fromLTRB(10, 8, 10 + insets.right, 8),
-              child: ListView(children: [
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Expanded(child: ListView(children: [
                 _WellsDiagram(nx: n12, ny: n13, step: _step, done: [for (final b in _boxes) b != null]),
                 const SizedBox(height: 6),
                 for (var k = 0; k <= _review; k++) _stepTile(k),
@@ -741,6 +761,9 @@ class _ManualWellsScreenState extends State<ManualWellsScreen> {
                   label: const Text('Example on a real plate', style: TextStyle(fontSize: 12)),
                 ),
                 _hint('Two fingers: zoom and pan.'),
+                ])),
+                const Divider(height: 10),
+                _actionBar(),
               ]),
             ),
           ),

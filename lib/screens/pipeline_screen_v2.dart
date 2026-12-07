@@ -2340,6 +2340,8 @@ class _PipelineWorkspaceScreenState extends State<PipelineWorkspaceScreen> {
             image: edit,
             grid: _inference.grid,
             initial: initial,
+            // Box lấy từ lưới tự động (chưa chỉnh tay lần nào): đi qua từng góc từ bước ①
+            startAtFirstStep: m2 != null && m2.manual == null,
             // YOLO trên ảnh hiển thị ≤2048 px -> px ảnh warp gốc: chấm well + chạm hút box
             detectWells: () => _inference.detectWellBoxes(edit.path,
                 scaleX: edit.srcW / edit.dispW, scaleY: edit.srcH / edit.dispH),
